@@ -193,7 +193,10 @@ impl WikidataPapers {
 
     fn create_author_statements(&mut self, authors: &Vec<GenericAuthorInfo>, item: &mut Entity) {
         let mut seen_q_items: HashSet<String> = HashSet::new();
-        let mut seen_names: HashSet<String> = HashSet::new();
+        // For P2093, the same name may legitimately occur more than once at
+        // different positions (two different people). Only treat it as a
+        // duplicate when the position is the same or unknown.
+        let mut seen_name_ordinals: HashMap<String, HashSet<Option<String>>> = HashMap::new();
         for author in authors {
             // Skip duplicate wikidata items (prevents duplicate P50 for same person)
             if let Some(q) = author.wikidata_item() {
@@ -204,9 +207,17 @@ impl WikidataPapers {
             // Skip duplicate author name strings for P2093
             if author.wikidata_item().is_none() {
                 if let Some(name) = author.name() {
-                    let key = GenericAuthorInfo::simplify_name(&name.to_lowercase());
-                    if !key.is_empty() && !seen_names.insert(key) {
-                        continue;
+                    let key = GenericAuthorInfo::normalize_name(name);
+                    if !key.is_empty() {
+                        let ordinal = author.list_number().map(str::to_string);
+                        let ordinals = seen_name_ordinals.entry(key).or_default();
+                        let unknown_or_duplicate = ordinals.contains(&None)
+                            || ordinal.is_none()
+                            || ordinals.contains(&ordinal);
+                        if unknown_or_duplicate {
+                            continue;
+                        }
+                        ordinals.insert(ordinal);
                     }
                 }
             }
@@ -224,7 +235,7 @@ impl WikidataPapers {
             Some(q) => q,
             None => return,
         };
-        if Self::get_p50s_from_item(item).contains(&format!("Q{}", author_q)) {
+        if Self::get_p50s_from_item(item).contains(&author_q.to_string()) {
             return; // Had that author already
         }
 
@@ -285,16 +296,18 @@ impl WikidataPapers {
 
         // If a name occurs more than once on the paper, a name-only match
         // cannot tell the people apart. Require the same P1545 list
-        // number in that case; otherwise leave the P2093 alone.
+        // number in that case; otherwise leave the P2093 alone. P50s with a
+        // P1932 qualifier count too: an already-linked author with the same
+        // name makes the remaining name string ambiguous.
         let mut name_counts: HashMap<String, usize> = HashMap::new();
         for statement in item.claims() {
-            if statement.property() != "P2093" {
+            if !matches!(statement.property(), "P2093" | "P50") {
                 continue;
             }
             if let Some(author) = GenericAuthorInfo::new_from_statement(statement) {
                 if let Some(name) = author.name() {
                     *name_counts
-                        .entry(Self::normalize_author_name(name))
+                        .entry(GenericAuthorInfo::normalize_name(name))
                         .or_default() += 1;
                 }
             }
@@ -321,7 +334,7 @@ impl WikidataPapers {
                 .name()
                 .map(|name| {
                     name_counts
-                        .get(&Self::normalize_author_name(name))
+                        .get(&GenericAuthorInfo::normalize_name(name))
                         .copied()
                         .unwrap_or_default()
                         > 1
@@ -347,15 +360,6 @@ impl WikidataPapers {
         }
 
         Self::remove_statements_with_no_value(item);
-    }
-
-    fn normalize_author_name(name: &str) -> String {
-        // Case- and word-order-insensitive. "Giorgio Alimonti" and
-        // "Alimonti Giorgio" are the same ambiguous name for matching
-        // purposes, so they require list-number evidence.
-        let mut parts: Vec<&str> = name.split_whitespace().collect();
-        parts.sort_unstable();
-        parts.join(" ").to_lowercase()
     }
 
     pub fn create_or_update_author_statements(
@@ -1057,6 +1061,15 @@ mod tests {
         )
     }
 
+    /// Helper: create a P50 statement with an ordinal qualifier P1545
+    fn make_p50(q: &str, ordinal: &str) -> Statement {
+        Statement::new_normal(
+            Snak::new_item("P50", q),
+            vec![Snak::new_string("P1545", ordinal)],
+            vec![],
+        )
+    }
+
     /// Helper: create a WikidataPapers with no adapters (for unit testing)
     /// and return the wiremock server so tests can add search mocks.
     async fn make_wdp_with_server() -> (WikidataPapers, wiremock::MockServer) {
@@ -1116,8 +1129,8 @@ mod tests {
     // === Bug reproduction: ordinal swapping (issue #3) ===
     //
     // When a P2093 "Giorgio Alimonti" at ordinal #42 is matched to adapter
-    // author with the same name but ordinal #44, the resulting P50 should
-    // keep ordinal #42 (from Wikidata), not #44 (from the adapter).
+    // author with the same name and ordinal, the resulting P50 should keep
+    // ordinal #42 (from Wikidata), not the adapter's copy.
 
     #[tokio::test]
     async fn update_author_statements_preserves_p2093_ordinal() {
@@ -1125,11 +1138,10 @@ mod tests {
         let mut item = Entity::new_empty_item();
         item.add_claim(make_p2093("Giorgio Alimonti", "42"));
 
-        // Adapter author with same name but different ordinal
         let mut adapter_author = GenericAuthorInfo::new();
         adapter_author.set_name(Some("Giorgio Alimonti".to_string()));
         adapter_author.set_wikidata_item(Some("Q64863661".to_string()));
-        adapter_author.set_list_number(Some("44".to_string())); // different ordinal!
+        adapter_author.set_list_number(Some("42".to_string()));
 
         wdp.update_author_statements(&[adapter_author], &mut item);
 
@@ -1138,13 +1150,40 @@ mod tests {
         let claim = &item.claims()[0];
         assert_eq!(claim.main_snak().property(), "P50", "Should be P50");
 
-        // The ordinal should be #42 (from the original P2093), NOT #44 (from the
-        // adapter)
         let ordinal = get_ordinal(claim);
         assert_eq!(
             ordinal,
             Some("42".to_string()),
             "Ordinal should be preserved from the original P2093 statement, not taken from adapter"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_author_statements_refuses_different_list_numbers() {
+        // Same name but different positions: the adapter author is a
+        // different person (or at least unproven to be the same). Replacing
+        // the P2093 would put the wrong item at the wrong position.
+        let wdp = make_wdp().await;
+        let mut item = Entity::new_empty_item();
+        item.add_claim(make_p2093("Giorgio Alimonti", "42"));
+
+        let mut adapter_author = GenericAuthorInfo::new();
+        adapter_author.set_name(Some("Giorgio Alimonti".to_string()));
+        adapter_author.set_wikidata_item(Some("Q64863661".to_string()));
+        adapter_author.set_list_number(Some("44".to_string()));
+
+        wdp.update_author_statements(&[adapter_author], &mut item);
+
+        assert!(
+            !item.has_claims_with_property("P50"),
+            "must not replace a P2093 with a different list number"
+        );
+        assert_eq!(
+            item.claims()
+                .iter()
+                .filter(|s| s.property() == "P2093")
+                .count(),
+            1
         );
     }
 
@@ -1534,11 +1573,11 @@ mod tests {
 
     #[tokio::test]
     async fn create_author_statements_dedups_by_name_when_no_item() {
-        // Two authors with the same simplified name and NO wikidata_item
-        // must not produce two P2093s.
+        // Two entries with the same name at the same position are the same
+        // author from two sources; only one P2093 may be added.
         let mut wdp = make_wdp().await;
         let a1 = author_named("Alice Smith", 1);
-        let a2 = author_named("alice smith", 2); // simplified-equivalent
+        let a2 = author_named("alice smith", 1);
 
         let mut item = Entity::new_empty_item();
         wdp.create_author_statements(&vec![a1, a2], &mut item);
@@ -1550,7 +1589,29 @@ mod tests {
             .count();
         assert_eq!(
             p2093_count, 1,
-            "duplicate simplified-name must produce only one P2093"
+            "duplicate simplified-name at the same position must produce only one P2093"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_author_statements_keeps_same_name_at_different_ordinals() {
+        // Two authors with the same name at different positions are two
+        // different people; dropping one would break the author list.
+        let mut wdp = make_wdp().await;
+        let a1 = author_named("Alice Smith", 1);
+        let a2 = author_named("Alice Smith", 2);
+
+        let mut item = Entity::new_empty_item();
+        wdp.create_author_statements(&vec![a1, a2], &mut item);
+
+        let p2093_count = item
+            .claims()
+            .iter()
+            .filter(|s| s.main_snak().property() == "P2093")
+            .count();
+        assert_eq!(
+            p2093_count, 2,
+            "same name at different positions must keep both authors"
         );
     }
 
@@ -1909,6 +1970,35 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn update_author_name_statement_does_not_duplicate_existing_p50() {
+        // If the paper already links the author, do not add a second P50
+        // just because a P2093 with the same name is still present.
+        let wdp = make_wdp().await;
+        let mut item = Entity::new_empty_item();
+        item.add_claim(make_p50("Q1", "1"));
+        item.add_claim(make_p2093("John Smith", "1"));
+
+        let mut author = GenericAuthorInfo::new();
+        author.set_name(Some("John Smith".to_string()));
+        author.set_wikidata_item(Some("Q1".to_string()));
+
+        wdp.update_author_name_statement("John Smith", &author, &mut item);
+
+        let p50_count = item
+            .claims()
+            .iter()
+            .filter(|s| s.property() == "P50")
+            .count();
+        let p2093_count = item
+            .claims()
+            .iter()
+            .filter(|s| s.property() == "P2093")
+            .count();
+        assert_eq!(p50_count, 1, "must not duplicate an existing P50");
+        assert_eq!(p2093_count, 1, "the redundant P2093 is left untouched");
     }
 
     // === P0-4: all-ranks DOI and redirect checks ========================

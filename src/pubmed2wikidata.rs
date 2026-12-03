@@ -236,11 +236,11 @@ impl ScientificPublicationAdapter for Pubmed2Wikidata {
         };
 
         // PubMed uses ISO 639-2 codes ("eng", "ger", "fre", …). We only
-        // have a reliable Wikidata locale tag for English; for other
-        // languages, leave the title to a language-aware adapter rather
-        // than mislabelling it as English.
-        let language = article.language.as_deref().unwrap_or("eng");
-        if language != "eng" && language != "en" {
+        // have a reliable Wikidata locale tag for English; for other or
+        // missing languages, leave the title to a language-aware adapter
+        // rather than mislabelling it as English.
+        let language = article.language.as_deref();
+        if !matches!(language, Some("eng") | Some("en")) {
             return vec![];
         }
 
@@ -579,6 +579,7 @@ mod tests {
                     pmid: 1,
                     article: Some(Article {
                         title: Some("A Test Paper Title".to_string()),
+                        language: Some("eng".to_string()),
                         ..Article::new()
                     }),
                     ..MedlineCitation::new()
@@ -603,6 +604,29 @@ mod tests {
                     article: Some(Article {
                         title: Some("Ein deutscher Titel".to_string()),
                         language: Some("ger".to_string()),
+                        ..Article::new()
+                    }),
+                    ..MedlineCitation::new()
+                }),
+                pubmed_data: None,
+            },
+        );
+        assert!(pm.get_work_titles("1").is_empty());
+    }
+
+    #[test]
+    fn get_work_titles_skips_missing_language() {
+        // A missing language is not proof that the title is English; adding
+        // it as `@en` would mislabel the item.
+        let mut pm = Pubmed2Wikidata::new();
+        pm.work_cache.insert(
+            "1".to_string(),
+            PubmedArticle {
+                medline_citation: Some(MedlineCitation {
+                    pmid: 1,
+                    article: Some(Article {
+                        title: Some("A Title Without A Language".to_string()),
+                        language: None,
                         ..Article::new()
                     }),
                     ..MedlineCitation::new()

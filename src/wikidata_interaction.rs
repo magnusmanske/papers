@@ -81,6 +81,8 @@ pub(crate) fn build_edit_params(
         ("action".to_string(), "wbeditentity".to_string()),
         ("data".to_string(), diff_json.to_string()),
         ("token".to_string(), token.to_string()),
+        // Never let a session expire into an anonymous edit.
+        ("assert".to_string(), "user".to_string()),
     ]);
     if let Some(summary) = summary {
         params.insert("summary".to_string(), summary.to_string());
@@ -102,7 +104,9 @@ pub(crate) fn build_edit_params(
 /// Applies `diff` with change tags.
 ///
 /// `entity_id` is `Some(q)` for an existing item and `None` for a new one.
-/// This mirrors `EntityDiff::apply_diff`, but adds `tags`; keep the success
+/// The request asserts a logged-in user, so an expired session fails rather
+/// than writing anonymously. This mirrors `EntityDiff::apply_diff` plus
+/// `tags`; keep the success
 /// parsing in sync with the upstream implementation.
 pub(crate) async fn apply_diff_with_tags(
     mw_api: &mut Api,
@@ -210,6 +214,7 @@ mod tests {
             "token",
         );
         assert_eq!(params["action"], "wbeditentity");
+        assert_eq!(params["assert"], "user");
         assert_eq!(params["new"], "item");
         assert_eq!(params["tags"], "sourcemd|test");
         assert_eq!(params["summary"], "test summary");

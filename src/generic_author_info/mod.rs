@@ -108,10 +108,21 @@ impl GenericAuthorInfo {
     }
 
     pub fn find_best_match(&self, authors: &[GenericAuthorInfo]) -> Option<(usize, u16)> {
+        // An external identifier (ORCID, etc.) or an already-resolved item
+        // is stronger evidence than a name. When at least one candidate has
+        // such evidence, do not fall back to a name-only candidate: that is
+        // how a namesake gets the wrong identifier or Wikidata item.
+        let has_strong_identity = authors
+            .iter()
+            .any(|author| self.shares_identity_with(author));
+
         let mut best_candidate: usize = 0;
         let mut best_points: u16 = 0;
         let mut multiple_best: bool = false;
         for (candidate_id, author) in authors.iter().enumerate() {
+            if has_strong_identity && !self.shares_identity_with(author) {
+                continue;
+            }
             let points = self.compare(author);
             if points > best_points {
                 best_points = points;
@@ -354,6 +365,20 @@ impl GenericAuthorInfo {
             return ret;
         }
 
+        // A consortium/group name must never become a human (`Q5`) item,
+        // even if it carries an ORCID-like identifier. Leave the P2093.
+        if ret
+            .name
+            .as_deref()
+            .is_some_and(Self::name_looks_like_organization)
+        {
+            tracing::warn!(
+                name = ?ret.name,
+                "refusing to create a human item for an organisation-like name"
+            );
+            return ret;
+        }
+
         // Labels/aliases
         let mut item = Entity::new_empty_item();
         ret.initialize_author_item(&mut item);
@@ -431,6 +456,93 @@ impl GenericAuthorInfo {
 
     fn asciify_string(&self, s: &str) -> String {
         deunicode(s).to_lowercase()
+    }
+
+    /// Normalises a name for equality checks and duplicate detection.
+    ///
+    /// Accents are stripped, case is ignored, punctuation is treated as a
+    /// separator, and word order is ignored, so `"José García"`,
+    /// `"Garcia, Jose"` and `"JOSE GARCIA"` land on the same key. This is
+    /// used to spot ambiguous same-name authors; it is deliberately not a
+    /// fuzzy match.
+    pub fn normalize_name(name: &str) -> String {
+        let mut parts: Vec<String> = deunicode(name)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        parts.sort_unstable();
+        parts.join(" ")
+    }
+
+    /// Heuristic guard against creating a human item for an organisation.
+    ///
+    /// Author strings are full of consortia, study groups and institutions.
+    /// A false positive only leaves the `P2093` in place, which is safe; a
+    /// false negative creates a bogus `P31=Q5` item, which is not.
+    pub fn name_looks_like_organization(name: &str) -> bool {
+        const PHRASES: &[&str] = &[
+            "working group",
+            "study group",
+            "task force",
+            "steering committee",
+            "writing group",
+            "et al",
+            "collaborators",
+            "investigators",
+            "consortium",
+        ];
+        const WORDS: &[&str] = &[
+            "collaboration",
+            "group",
+            "team",
+            "committee",
+            "initiative",
+            "network",
+            "society",
+            "association",
+            "institute",
+            "university",
+            "department",
+            "laboratory",
+            "centre",
+            "center",
+            "foundation",
+            "corporation",
+            "company",
+            "project",
+            "panel",
+            "board",
+            "council",
+            "organization",
+            "organisation",
+            "federation",
+            "alliance",
+            "cooperation",
+            "college",
+            "hospital",
+            "clinic",
+            "agency",
+            "inc",
+            "ltd",
+            "gmbh",
+        ];
+        let phrase_space: String = deunicode(name)
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if PHRASES.iter().any(|phrase| phrase_space.contains(phrase)) {
+            return true;
+        }
+        let normalized = Self::normalize_name(name);
+        if normalized.is_empty() {
+            return false;
+        }
+        normalized
+            .split_whitespace()
+            .any(|word| WORDS.contains(&word))
     }
 
     /// Simplifies a name by removing short words
@@ -552,17 +664,46 @@ impl GenericAuthorInfo {
     /// 1. **Item match (early return)**: if both authors carry a
     ///    `wikidata_item`, equality decides everything (no other signals
     ///    can override it).
-    /// 2. **Shared external-id properties** (DOI, ORCID, etc.).
-    /// 3. **Name match** via [`Self::author_names_match`], plus a 1-point
-    ///    tie-breaker for exact match after accent normalisation.
-    /// 4. **List-number match**, optionally bumped to a higher score
-    ///    when the names also share their longest token AND don't have
-    ///    conflicting initials.
+    /// 2. **List-number conflict gate**: if both sides have a position and
+    ///    they differ, they are different authors unless a shared external
+    ///    identifier proves otherwise. Author order is data, not noise.
+    /// 3. **Shared external-id properties** (DOI, ORCID, etc.), name match
+    ///    via [`Self::author_names_match`] (plus a 1-point exact-match
+    ///    tie-breaker), and list-number agreement.
     pub fn compare(&self, author2: &GenericAuthorInfo) -> u16 {
         if let Some(score) = self.score_item_match(author2) {
             return score;
         }
-        self.score_props(author2) + self.score_name(author2) + self.score_list_number(author2)
+        let props = self.score_props(author2);
+        if props == 0 && self.list_numbers_conflict(author2) {
+            return 0;
+        }
+        props + self.score_name(author2) + self.score_list_number(author2)
+    }
+
+    /// True when both sides carry a list number (`P1545`) and the numbers
+    /// differ. A name-only match must never override this: the same name at
+    /// two positions is two authors far more often than it is one author
+    /// whose position a source got wrong.
+    fn list_numbers_conflict(&self, other: &Self) -> bool {
+        matches!(
+            (&self.list_number, &other.list_number),
+            (Some(a), Some(b)) if a != b
+        )
+    }
+
+    /// True when the two records are provably the same identity through a
+    /// shared external identifier or an equal, non-empty Wikidata item.
+    fn shares_identity_with(&self, other: &Self) -> bool {
+        if matches!(
+            (&self.wikidata_item, &other.wikidata_item),
+            (Some(a), Some(b)) if a == b
+        ) {
+            return true;
+        }
+        self.prop2id
+            .iter()
+            .any(|(prop, id)| other.prop2id.get(prop) == Some(id))
     }
 
     /// Resolves the wikidata_item half of [`Self::compare`]: returns

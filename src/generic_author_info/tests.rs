@@ -90,6 +90,51 @@ fn compare_by_list_number() {
 }
 
 #[test]
+fn compare_rejects_different_list_numbers_without_external_id() {
+    // Same name, different positions: two different people. A name-only
+    // match must not override the position evidence.
+    let ga1 = GenericAuthorInfo::new_from_name_num("John Smith", 1);
+    let ga2 = GenericAuthorInfo::new_from_name_num("John Smith", 2);
+    assert_eq!(ga1.compare(&ga2), 0);
+    assert!(ga1.find_best_match(&[ga2]).is_none());
+}
+
+#[test]
+fn compare_allows_different_list_numbers_with_shared_external_id() {
+    // An explicit identifier proves identity even when sources disagree on
+    // author order.
+    let mut ga1 = GenericAuthorInfo::new_from_name_num("John Smith", 1);
+    ga1.prop2id
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+    let mut ga2 = GenericAuthorInfo::new_from_name_num("John Smith", 3);
+    ga2.prop2id
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+    assert!(ga1.compare(&ga2) >= SCORE_MATCH_MIN);
+}
+
+#[test]
+fn find_best_match_prefers_external_id_over_name() {
+    // A namesake without the identifier would score higher on name alone;
+    // the shared ORCID must win.
+    let mut self_author = GenericAuthorInfo::new();
+    self_author
+        .prop2id_mut()
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+
+    let namesake = GenericAuthorInfo::new_from_name_num("John Smith", 1);
+    let mut identified = GenericAuthorInfo::new_from_name_num("J. Smith", 2);
+    identified
+        .prop2id_mut()
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+
+    let authors = vec![namesake, identified];
+    let (candidate, _) = self_author
+        .find_best_match(&authors)
+        .expect("external ID should match");
+    assert_eq!(candidate, 1, "must pick the candidate sharing the ORCID");
+}
+
+#[test]
 fn create_author_statement_in_paper_item() {
     let mut item = Entity::new_empty_item();
     let ga = GenericAuthorInfo::new();
@@ -678,21 +723,72 @@ fn deduplicate_preserves_first_entry_data() {
 }
 
 #[test]
-fn deduplicate_tolerates_different_list_numbers_when_names_match_strongly() {
-    // Two authors with the same full name but different list numbers (from sources
-    // that disagree on ordering) should be merged; the first entry's list
-    // number is kept.
+fn deduplicate_keeps_same_name_authors_at_different_positions() {
+    // Same name at two known positions is two authors. Merging them would
+    // silently drop one from the paper.
     let first = GenericAuthorInfo::new_from_name_num("Heinrich Manske", 1);
-    let mut second = GenericAuthorInfo::new_from_name_num("Heinrich Manske", 3); // shifted position
+    let mut second = GenericAuthorInfo::new_from_name_num("Heinrich Manske", 3);
     second
         .prop2id
         .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
 
-    let mut authors = vec![first.clone(), second];
+    let mut authors = vec![first, second];
+    GenericAuthorInfo::deduplicate(&mut authors);
+    assert_eq!(authors.len(), 2);
+}
+
+#[test]
+fn deduplicate_merges_same_name_at_same_position() {
+    let first = GenericAuthorInfo::new_from_name_num("Heinrich Manske", 1);
+    let mut second = GenericAuthorInfo::new_from_name_num("Heinrich Manske", 1);
+    second
+        .prop2id
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+
+    let mut authors = vec![first, second];
     GenericAuthorInfo::deduplicate(&mut authors);
     assert_eq!(authors.len(), 1);
-    assert_eq!(authors[0].list_number, first.list_number); // First's list number kept
-    assert!(authors[0].prop2id.contains_key("P496")); // ORCID absorbed
+    assert!(authors[0].prop2id.contains_key("P496"));
+}
+
+#[test]
+fn normalize_name_is_accent_and_order_insensitive() {
+    assert_eq!(
+        GenericAuthorInfo::normalize_name("José García"),
+        GenericAuthorInfo::normalize_name("Garcia, Jose")
+    );
+    assert_eq!(
+        GenericAuthorInfo::normalize_name("JOSE GARCIA"),
+        GenericAuthorInfo::normalize_name("García José")
+    );
+    assert_ne!(
+        GenericAuthorInfo::normalize_name("John Smith"),
+        GenericAuthorInfo::normalize_name("Jane Smith")
+    );
+}
+
+#[test]
+fn organization_name_detection() {
+    for name in [
+        "CMS Collaboration",
+        "The ATLAS Collaboration",
+        "XYZ Study Group",
+        "Consortium for Genomic Research",
+        "Department of Physics",
+        "Smith et al.",
+        "Working Group on Methods",
+    ] {
+        assert!(
+            GenericAuthorInfo::name_looks_like_organization(name),
+            "{name:?} should look like an organisation"
+        );
+    }
+    for name in ["John Smith", "Maria Garcia", "Heinrich Magnus Manske"] {
+        assert!(
+            !GenericAuthorInfo::name_looks_like_organization(name),
+            "{name:?} should look like a person"
+        );
+    }
 }
 
 // --- initials conflict detection tests ---
@@ -861,7 +957,46 @@ fn compare_list_number_conflicting_initials_only_gets_list_number() {
     assert!(!ga1.has_partial_match(&[ga2]));
 }
 
+// --- P0-7: organisation guard in get_or_create_author_item ---
+
+#[tokio::test]
+async fn get_or_create_author_item_refuses_organization_name() {
+    use std::sync::Arc;
+
+    use crate::test_helpers::{add_search_mock, start_mediawiki_mock_server};
+
+    const SEARCH_EMPTY: &str = include_str!("../../test_data/search_empty.json");
+    let server = start_mediawiki_mock_server().await;
+    add_search_mock(
+        &server,
+        "haswbstatement:P496=0000-0001-2345-6789",
+        SEARCH_EMPTY,
+    )
+    .await;
+    let mw_api = Arc::new(tokio::sync::RwLock::new(
+        wikibase::mediawiki::api::Api::new(&server.uri())
+            .await
+            .unwrap(),
+    ));
+    let cache = Arc::new(crate::wikidata_string_cache::WikidataStringCache::new(
+        mw_api.clone(),
+    ));
+
+    let mut author = GenericAuthorInfo::new();
+    author.set_name(Some("CMS Collaboration".to_string()));
+    author
+        .prop2id_mut()
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+
+    let result = author
+        .get_or_create_author_item(mw_api, cache, false, &[])
+        .await;
+    assert!(
+        result.wikidata_item().is_none(),
+        "an organisation-like name must not become a human item"
+    );
+}
+
 // TODO:
 // fn new_from_statement
-// fn get_or_create_author_item(
 // fn update_author_item(
