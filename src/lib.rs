@@ -10,6 +10,7 @@ pub mod arxiv2wikidata;
 pub mod author_name_string;
 pub mod crossref2wikidata;
 pub mod datacite2wikidata;
+pub mod doi;
 pub mod error;
 pub mod europepmc2wikidata;
 pub mod generic_author_info;

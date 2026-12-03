@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -6,7 +7,7 @@ use wikibase::{entity_diff::*, mediawiki::api::Api, *};
 use wikimisc::wikidata::Wikidata;
 
 use crate::{
-    error::Result,
+    error::{Error, Result},
     http_client::{http_client, USER_AGENT},
 };
 
@@ -37,25 +38,101 @@ pub trait WikidataInteraction {
     /// `Err(_)` if the underlying API call fails so callers can mark the
     /// command failed instead of silently dropping the write.
     async fn create_item(&self, item: &Entity, mw_api: Arc<RwLock<Api>>) -> Result<Option<String>> {
+        self.create_item_with_tags(item, mw_api, &[]).await
+    }
+
+    /// Like [`Self::create_item`], but applies the given change tags.
+    /// The tag must already exist on the target wiki.
+    async fn create_item_with_tags(
+        &self,
+        item: &Entity,
+        mw_api: Arc<RwLock<Api>>,
+        tags: &[String],
+    ) -> Result<Option<String>> {
         let params = EntityDiffParams::all();
         let mut diff = EntityDiff::new(&Entity::new_empty_item(), item, &params);
         diff.set_edit_summary(Some("(automated edit by SourceMD)".to_string()));
         if diff.is_empty() {
             return Ok(None);
         }
-        // Write lock is held for the duration of `apply_diff` because
-        // `wikibase::EntityDiff::apply_diff` requires `&mut Api` (its
-        // internal `get_edit_token` mutates the CSRF cache; the actual
-        // POST only needs `&Api`). The two halves aren't separately
-        // exposed upstream — see audits/STATUS.md P1-3 — so concurrent
-        // creates on the same Api serialise here. Drop the guard as
-        // soon as apply_diff returns to keep the lock window minimal.
+        // `EntityDiff::apply_diff` needs `&mut Api` for the CSRF token. We
+        // implement the POST locally so we can pass `tags`; upstream does
+        // not expose tags on `apply_diff`.
         let new_json = {
             let mut mw_api = mw_api.write().await;
-            diff.apply_diff(&mut mw_api, &diff).await?
+            apply_diff_with_tags(&mut mw_api, &diff, None, tags).await?
         };
         Ok(EntityDiff::get_entity_id(&new_json))
     }
+}
+
+/// Parameters for one `wbeditentity` call.
+///
+/// Kept separate from the HTTP call so the tag/id/new/summary wiring is
+/// unit-testable without a MediaWiki server.
+pub(crate) fn build_edit_params(
+    diff_json: &str,
+    summary: Option<&str>,
+    entity_id: Option<&str>,
+    tags: &[String],
+    token: &str,
+) -> HashMap<String, String> {
+    let mut params = HashMap::from([
+        ("action".to_string(), "wbeditentity".to_string()),
+        ("data".to_string(), diff_json.to_string()),
+        ("token".to_string(), token.to_string()),
+    ]);
+    if let Some(summary) = summary {
+        params.insert("summary".to_string(), summary.to_string());
+    }
+    match entity_id {
+        Some(id) => {
+            params.insert("id".to_string(), id.to_string());
+        }
+        None => {
+            params.insert("new".to_string(), "item".to_string());
+        }
+    }
+    if !tags.is_empty() {
+        params.insert("tags".to_string(), tags.join("|"));
+    }
+    params
+}
+
+/// Applies `diff` with change tags.
+///
+/// `entity_id` is `Some(q)` for an existing item and `None` for a new one.
+/// This mirrors `EntityDiff::apply_diff`, but adds `tags`; keep the success
+/// parsing in sync with the upstream implementation.
+pub(crate) async fn apply_diff_with_tags(
+    mw_api: &mut Api,
+    diff: &EntityDiff,
+    entity_id: Option<&str>,
+    tags: &[String],
+) -> Result<serde_json::Value> {
+    let json = diff.as_str().map_err(|e| {
+        Error::Wikibase(WikibaseError::Diff(format!(
+            "Failed to serialize diff: {e}"
+        )))
+    })?;
+    let token = mw_api.get_edit_token().await?;
+    let params = build_edit_params(
+        &json,
+        diff.edit_summary().as_deref(),
+        entity_id,
+        tags,
+        &token,
+    );
+    let res = mw_api.post_query_api_json(&params).await?;
+    if res["success"].as_i64() == Some(1) {
+        return Ok(match &res["entity"] {
+            serde_json::Value::Null => res,
+            entity => entity.clone(),
+        });
+    }
+    Err(Error::Wikibase(WikibaseError::Diff(format!(
+        "Failed to apply diff, result: {res:?}"
+    ))))
 }
 
 #[cfg(test)]
@@ -121,5 +198,30 @@ mod tests {
             "expected Ok(None), got {:?}",
             r.as_ref().err()
         );
+    }
+
+    #[test]
+    fn edit_params_new_item_with_tags() {
+        let params = build_edit_params(
+            "{}",
+            Some("test summary"),
+            None,
+            &["sourcemd".to_string(), "test".to_string()],
+            "token",
+        );
+        assert_eq!(params["action"], "wbeditentity");
+        assert_eq!(params["new"], "item");
+        assert_eq!(params["tags"], "sourcemd|test");
+        assert_eq!(params["summary"], "test summary");
+        assert!(!params.contains_key("id"));
+    }
+
+    #[test]
+    fn edit_params_existing_item_without_tags() {
+        let params = build_edit_params("{}", None, Some("Q42"), &[], "token");
+        assert_eq!(params["id"], "Q42");
+        assert!(!params.contains_key("new"));
+        assert!(!params.contains_key("tags"));
+        assert!(!params.contains_key("summary"));
     }
 }

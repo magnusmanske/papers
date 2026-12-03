@@ -107,6 +107,7 @@ impl SourceMDbot {
                     self.config.read().await.mw_api(),
                     self.cache.clone(),
                     false,
+                    &[],
                 )
                 .await
         } else {
@@ -219,7 +220,18 @@ impl SourceMDbot {
     }
 
     fn new_wdp(&self, _command: &SourceMDcommand) -> WikidataPapers {
-        WikidataPapers::with_default_adapters(self.cache.clone())
+        let mut wdp = WikidataPapers::with_default_adapters(self.cache.clone());
+        let tags: Vec<String> = std::env::var("SOURCE_MD_EDIT_TAGS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !tags.is_empty() {
+            wdp.set_edit_tags(tags);
+        }
+        wdp
     }
 }
 

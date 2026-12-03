@@ -57,3 +57,7 @@ echo '0000-0001-5916-0947' | cargo run --release -- authors
 ### `bot`
 
 Runs a bot processing command batches in a database. Requires additional setup, not intended to be an end user functionality at this point.
+
+Edits can be tagged with `SOURCE_MD_EDIT_TAGS` (comma-separated, e.g.
+`sourcemd`). The tag must already exist on Wikidata; with no value, edits use
+the summary only.

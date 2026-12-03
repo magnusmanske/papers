@@ -17,13 +17,13 @@ The rule that governs all of these:
 | P0-1 empty `P1433` | **Fixed**: journal is resolved in `WikidataPapers`; requires a unique ISSN match |
 | P0-2 cache first-of-many / error caching | **Fixed**: typed `Lookup`; `Multiple`/`Error` are not cached and not treated as “not found” |
 | P0-3 first-item wins | **Fixed**: `ItemResolution` refuses ambiguity/conflict/unavailable |
-| P0-4 DOI validation | **Partial**: syntax/canonicalisation done; deprecated-rank and redirect checks still open |
+| P0-4 DOI validation | **Fixed**: syntax/canonicalisation, all-ranks WDQS check, and `doi.org` redirect check; lookup/proxy failures fail closed |
 | P0-5 empty/zero metadata | **Fixed**: `should_add_string` rejects empty/`0`/`n/a` |
 | P0-6 same-name authors | **Fixed for duplicate names**: requires matching `P1545`; external-ID preference still open |
 | P0-7 author creation from names | **Fixed**: name-only creation disabled; creation requires ORCID |
 | P0-8 `amend_author_item` over-edit | **Fixed**: split into `initialize_author_item` (new) and `amend_author_item` (external IDs only) |
 | P0-9 PubMed title language | **Mitigated**: non-English titles are skipped rather than labelled `en`; full language-aware titles still open |
-| P0-10 edit tags | **Open**: needs a `wikibase`/final-edit change |
+| P0-10 edit tags | **Mechanism fixed**: writes accept configurable tags (`WikidataPapers::set_edit_tags`, or `SOURCE_MD_EDIT_TAGS` for the bot); the tag must be registered on Wikidata, so the default remains empty |
 
 ---
 

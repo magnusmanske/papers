@@ -144,6 +144,16 @@ pub enum Error {
         reason: String,
     },
 
+    /// A DOI redirects to a different DOI, so creating under the supplied
+    /// DOI would duplicate the canonical item.
+    #[error("DOI '{original}' redirects to '{canonical}'; use the canonical DOI")]
+    DoiRedirect {
+        /// The DOI supplied by the caller.
+        original: String,
+        /// The DOI the proxy redirected to.
+        canonical: String,
+    },
+
     /// Two author records carry different Wikidata items and cannot merge.
     #[error("Cannot merge authors with different Wikidata items {first:?} and {second:?}")]
     ConflictingAuthorItems {

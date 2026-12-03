@@ -300,6 +300,7 @@ impl GenericAuthorInfo {
         mw_api: Arc<RwLock<Api>>,
         cache: Arc<WikidataStringCache>,
         allow_no_external_ids: bool,
+        tags: &[String],
     ) -> GenericAuthorInfo {
         let mut ret = self.clone();
         // Already has item?
@@ -360,7 +361,7 @@ impl GenericAuthorInfo {
         // Create new item and use its ID. On API error we degrade to
         // `None` so the outer best-effort flow can still proceed; the
         // caller's "no item ID" branch will pick it up.
-        ret.wikidata_item = match self.create_item(&item, mw_api).await {
+        ret.wikidata_item = match self.create_item_with_tags(&item, mw_api, tags).await {
             Ok(opt) => opt,
             Err(e) => {
                 tracing::warn!(error = %e, "create_item failed for author");
@@ -662,12 +663,13 @@ impl GenericAuthorInfo {
         &self,
         entities: &mut wikibase::entity_container::EntityContainer,
         mw_api: Arc<RwLock<Api>>,
+        tags: &[String],
     ) {
         let q = match &self.wikidata_item {
             Some(q) => q.to_string(),
             None => return,
         };
-        let original_item = match entities.get_entity(q) {
+        let original_item = match entities.get_entity(&q) {
             Some(i) => i.clone(),
             None => return,
         };
@@ -684,17 +686,29 @@ impl GenericAuthorInfo {
             return;
         }
 
-        // Write lock for the upstream-bounded reason described in
-        // wikidata_papers::apply_diff_for_item — `EntityContainer::apply_diff`
-        // delegates to `EntityDiff::apply_diff` which requires `&mut Api`
-        // for CSRF-token caching. See audits/STATUS.md P1-3.
-        {
+        // Tag-aware local equivalent of `EntityContainer::apply_diff`.
+        // `EntityContainer::apply_diff` swallows errors; we log and return
+        // so the caller can still report the failure.
+        let json = {
             let mut mw_api = mw_api.write().await;
-            entities.apply_diff(&mut mw_api, &diff).await;
-            // Guard drops here, releasing the write lock.
+            match crate::wikidata_interaction::apply_diff_with_tags(
+                &mut mw_api,
+                &diff,
+                Some(&q),
+                tags,
+            )
+            .await
+            {
+                Ok(json) => json,
+                Err(e) => {
+                    tracing::warn!(q, error = %e, "author item edit failed");
+                    return;
+                }
+            }
+        };
+        if let Err(e) = entities.set_entity_from_json(&json) {
+            tracing::warn!(q, error = %e, "failed to refresh author item cache");
         }
-
-        // TODO what?
     }
 }
 

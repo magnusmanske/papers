@@ -50,6 +50,18 @@ pub enum ItemResolution {
     /// At least one lookup failed. Do not create or update.
     /// Each tuple is `(property, identifier)`.
     Unavailable(Vec<(String, String)>),
+    /// The DOI redirects to a different DOI. Do not create under the old
+    /// DOI; surface the canonical one instead.
+    DoiRedirect {
+        /// The DOI supplied by the caller.
+        original: String,
+        /// The DOI the proxy redirected to.
+        canonical: String,
+    },
+}
+
+fn sparql_string_literal(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 pub struct EditResult {
@@ -73,6 +85,9 @@ pub struct WikidataPapers {
     edit_summary: Option<String>,
     testing: bool,
     entities: entity_container::EntityContainer,
+    wdqs: crate::wdqs::Wdqs,
+    doi_base_url: String,
+    edit_tags: Vec<String>,
 }
 
 impl WikidataInteraction for WikidataPapers {}
@@ -87,7 +102,30 @@ impl WikidataPapers {
             edit_summary: None,
             testing: false,
             entities,
+            wdqs: crate::wdqs::Wdqs::default(),
+            doi_base_url: crate::doi::DOI_BASE.to_string(),
+            edit_tags: vec![],
         }
+    }
+
+    /// Use a custom WDQS client (tests point this at a mock).
+    pub fn set_wdqs(&mut self, wdqs: crate::wdqs::Wdqs) {
+        self.wdqs = wdqs;
+    }
+
+    /// Use a custom DOI proxy base (tests point this at a mock).
+    pub fn set_doi_base_url(&mut self, base: impl Into<String>) {
+        self.doi_base_url = base.into();
+    }
+
+    /// Change tags applied to edits made by this instance. The tag must
+    /// exist on Wikidata; pass an empty list to leave edits untagged.
+    pub fn set_edit_tags(&mut self, tags: Vec<String>) {
+        self.edit_tags = tags;
+    }
+
+    pub fn edit_tags(&self) -> &[String] {
+        &self.edit_tags
     }
 
     /// Constructor that registers every built-in provider adapter in the
@@ -473,10 +511,15 @@ impl WikidataPapers {
         })
         .await?;
 
+        let edit_tags = self.edit_tags.clone();
         let mut futures = vec![];
         for author in &authors {
-            let future =
-                author.get_or_create_author_item(mw_api.clone(), self.cache.clone(), false);
+            let future = author.get_or_create_author_item(
+                mw_api.clone(),
+                self.cache.clone(),
+                false,
+                &edit_tags,
+            );
             futures.push(future);
         }
         let new_authors = futures::future::join_all(futures).await;
@@ -505,9 +548,10 @@ impl WikidataPapers {
         }
         drop(api);
 
+        let tags = self.edit_tags.clone();
         for author in authors {
             author
-                .update_author_item(&mut self.entities, mw_api.clone())
+                .update_author_item(&mut self.entities, mw_api.clone(), &tags)
                 .await;
         }
     }
@@ -575,6 +619,15 @@ impl WikidataPapers {
                         .collect::<Vec<_>>()
                         .join(", "),
                     reason: "one or more identifier lookups failed".to_string(),
+                });
+            }
+            ItemResolution::DoiRedirect {
+                original,
+                canonical,
+            } => {
+                return Err(Error::DoiRedirect {
+                    original,
+                    canonical,
                 });
             }
         };
@@ -682,24 +735,21 @@ impl WikidataPapers {
             println!("{}", diff.to_string_pretty().unwrap());
             Ok(None)
         } else {
-            // Why a write lock here at all:
-            // `wikibase::EntityDiff::apply_diff` takes `&mut mediawiki::Api`
-            // because internally it calls `Api::get_edit_token().await`
-            // which mutates the cached CSRF token. The actual edit POST
-            // (`post_query_api_json`) only needs `&Api` — but the
-            // upstream API doesn't expose the two halves separately, so
-            // we have to hold the write lock for the whole call.
-            //
-            // Concurrent edits on one Api therefore serialise here; that
-            // bottleneck is **upstream-bounded** and the path forward is
-            // a `wikibase` PR splitting the two phases. See audits/STATUS.md P1-3.
-            //
-            // What we *can* do is release the lock as soon as
-            // `apply_diff` returns, so the post-edit JSON parsing below
-            // doesn't keep blocking other writers.
+            // `EntityDiff::apply_diff` takes `&mut Api` for the CSRF token;
+            // the actual POST only needs `&Api`. We implement the POST
+            // locally so we can pass change tags (upstream `apply_diff` has
+            // no tags parameter).
+            let target_id = original_item.id().to_string();
+            let target = if target_id.is_empty() {
+                None
+            } else {
+                Some(target_id.as_str())
+            };
+            let tags = self.edit_tags.clone();
             let new_json = {
                 let mut api = mw_api.write().await;
-                diff.apply_diff(&mut api, &diff).await?
+                crate::wikidata_interaction::apply_diff_with_tags(&mut api, &diff, target, &tags)
+                    .await?
                 // `api` (the write lock guard) drops here.
             };
             match EntityDiff::get_entity_id(&new_json) {
@@ -760,6 +810,7 @@ impl WikidataPapers {
         let mut by_item: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
         let mut unavailable = Vec::new();
+        let mut doi_redirect: Option<(String, String)> = None;
 
         for id in ids {
             let (prop, key) = match id.work_type() {
@@ -781,7 +832,58 @@ impl WikidataPapers {
                 crate::wikidata_string_cache::Lookup::Unique(q) => {
                     by_item.entry(q).or_default().push((prop, key));
                 }
-                crate::wikidata_string_cache::Lookup::NotFound => {}
+                crate::wikidata_string_cache::Lookup::NotFound => {
+                    if prop == "P356" {
+                        // `haswbstatement` may not expose deprecated ranks.
+                        // Ask WDQS for any rank before allowing creation.
+                        match self.items_for_doi_any_rank(&key).await {
+                            Ok(items) if items.is_empty() => {
+                                match crate::doi::canonical_doi_redirect(&key, &self.doi_base_url)
+                                    .await
+                                {
+                                    crate::doi::DoiResolution::NotRedirected => {}
+                                    crate::doi::DoiResolution::Redirected(canonical) => {
+                                        doi_redirect = Some((key, canonical));
+                                    }
+                                    crate::doi::DoiResolution::Unavailable(reason) => {
+                                        tracing::warn!(
+                                            doi = %key,
+                                            error = %reason,
+                                            "DOI proxy check failed; refusing to create"
+                                        );
+                                        unavailable.push((prop, key));
+                                    }
+                                }
+                            }
+                            Ok(items) => {
+                                // The DOI exists on Wikidata, but not in the
+                                // active/primary rank. Use it rather than
+                                // creating a duplicate.
+                                if items.len() == 1 {
+                                    tracing::warn!(
+                                        doi = %key,
+                                        item = %items[0],
+                                        "DOI exists only in a non-primary rank; not creating a duplicate"
+                                    );
+                                    by_item
+                                        .entry(items[0].clone())
+                                        .or_default()
+                                        .push((prop, key));
+                                } else {
+                                    ambiguous.extend(items);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    doi = %key,
+                                    error = %e,
+                                    "all-ranks DOI lookup failed; refusing to create"
+                                );
+                                unavailable.push((prop, key));
+                            }
+                        }
+                    }
+                }
                 crate::wikidata_string_cache::Lookup::Multiple(items) => {
                     ambiguous.extend(items);
                 }
@@ -794,6 +896,12 @@ impl WikidataPapers {
 
         if !unavailable.is_empty() {
             return ItemResolution::Unavailable(unavailable);
+        }
+        if let Some((original, canonical)) = doi_redirect {
+            return ItemResolution::DoiRedirect {
+                original,
+                canonical,
+            };
         }
         if !ambiguous.is_empty() {
             let mut items: Vec<String> = ambiguous.into_iter().collect();
@@ -812,6 +920,38 @@ impl WikidataPapers {
                     .collect(),
             ),
         }
+    }
+
+    /// Looks up a DOI in **all** ranks via WDQS.
+    ///
+    /// `haswbstatement` is not a reliable way to find deprecated or
+    /// non-preferred statements, so creation checks this before adding a
+    /// new item.
+    pub async fn items_for_doi_any_rank(&self, doi: &str) -> Result<Vec<String>> {
+        let literal = sparql_string_literal(&doi.to_uppercase());
+        let query = format!(
+            r#"SELECT DISTINCT ?q WHERE {{ ?q p:P356 ?statement . ?statement ps:P356 ?doi . FILTER(UCASE(STR(?doi)) = {literal}) }}"#
+        );
+        let result = self.wdqs.scholarly().query_json(&query).await?;
+        let bindings =
+            result["results"]["bindings"]
+                .as_array()
+                .ok_or(Error::InvalidSparqlResult {
+                    context: "items_for_doi_any_rank",
+                })?;
+        let mut items: Vec<String> = bindings
+            .iter()
+            .filter_map(|binding| {
+                binding["q"]["value"]
+                    .as_str()
+                    .and_then(|uri| uri.rsplit('/').next())
+                    .filter(|q| crate::identifiers::is_qid(q))
+                    .map(str::to_string)
+            })
+            .collect();
+        items.sort();
+        items.dedup();
+        Ok(items)
     }
 
     pub fn entities_mut(&mut self) -> &mut entity_container::EntityContainer {
@@ -1769,5 +1909,142 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    // === P0-4: all-ranks DOI and redirect checks ========================
+
+    const SEARCH_EMPTY: &str = r#"{"batchcomplete":"","query":{"search":[]}}"#;
+
+    fn sparql_doi_result(qs: &[&str]) -> serde_json::Value {
+        let bindings: Vec<serde_json::Value> = qs
+            .iter()
+            .map(|q| {
+                serde_json::json!({
+                    "q": {"type": "uri", "value": format!("http://www.wikidata.org/entity/{q}")}
+                })
+            })
+            .collect();
+        serde_json::json!({"head": {"vars": ["q"]}, "results": {"bindings": bindings}})
+    }
+
+    async fn wdp_with_sparql_result(
+        search_server: &wiremock::MockServer,
+        sparql_server: &wiremock::MockServer,
+        result: serde_json::Value,
+    ) -> WikidataPapers {
+        use wikimisc::sparql_endpoint::SparqlEndpoint;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(result))
+            .mount(sparql_server)
+            .await;
+        let endpoint = SparqlEndpoint::new(format!("{}/sparql", sparql_server.uri()));
+        let mut wdp = WikidataPapers::new(Arc::new(WikidataStringCache::new(Arc::new(
+            tokio::sync::RwLock::new(
+                wikibase::mediawiki::api::Api::new(&search_server.uri())
+                    .await
+                    .unwrap(),
+            ),
+        ))));
+        wdp.set_wdqs(crate::wdqs::Wdqs::new(endpoint.clone(), endpoint));
+        wdp
+    }
+
+    #[tokio::test]
+    async fn deprecated_doi_item_is_used_instead_of_creating_duplicate() {
+        let search_server = crate::test_helpers::start_mediawiki_mock_server().await;
+        crate::test_helpers::add_search_mock(
+            &search_server,
+            "haswbstatement:P356=10.9999/a",
+            SEARCH_EMPTY,
+        )
+        .await;
+        let sparql_server = wiremock::MockServer::start().await;
+        let wdp =
+            wdp_with_sparql_result(&search_server, &sparql_server, sparql_doi_result(&["Q7"]))
+                .await;
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        assert_eq!(
+            wdp.resolve_items_for_ids(&ids).await,
+            ItemResolution::One("Q7".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn doi_redirect_to_another_doi_is_refused() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let search_server = crate::test_helpers::start_mediawiki_mock_server().await;
+        crate::test_helpers::add_search_mock(
+            &search_server,
+            "haswbstatement:P356=10.9999/a",
+            SEARCH_EMPTY,
+        )
+        .await;
+        let sparql_server = wiremock::MockServer::start().await;
+        let mut wdp =
+            wdp_with_sparql_result(&search_server, &sparql_server, sparql_doi_result(&[])).await;
+
+        let doi_server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/10.9999/A"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", "https://doi.org/10.9999/b"),
+            )
+            .mount(&doi_server)
+            .await;
+        wdp.set_doi_base_url(format!("{}/", doi_server.uri()));
+
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        assert_eq!(
+            wdp.resolve_items_for_ids(&ids).await,
+            ItemResolution::DoiRedirect {
+                original: "10.9999/A".to_string(),
+                canonical: "10.9999/B".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn doi_proxy_failure_refuses_creation() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let search_server = crate::test_helpers::start_mediawiki_mock_server().await;
+        crate::test_helpers::add_search_mock(
+            &search_server,
+            "haswbstatement:P356=10.9999/a",
+            SEARCH_EMPTY,
+        )
+        .await;
+        let sparql_server = wiremock::MockServer::start().await;
+        let mut wdp =
+            wdp_with_sparql_result(&search_server, &sparql_server, sparql_doi_result(&[])).await;
+
+        let doi_server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/10.9999/A"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&doi_server)
+            .await;
+        wdp.set_doi_base_url(format!("{}/", doi_server.uri()));
+
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        assert!(matches!(
+            wdp.resolve_items_for_ids(&ids).await,
+            ItemResolution::Unavailable(_)
+        ));
     }
 }
