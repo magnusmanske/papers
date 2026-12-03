@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-Working notes for Claude when collaborating on this repository.
-
 ## Project at a glance
 
 - **Name:** `papers` (Rust crate + binary)
@@ -13,9 +9,9 @@ Working notes for Claude when collaborating on this repository.
 
 ## Hard rules
 
-- **Do not add the Claude attribution to commit messages.** No `Co-Authored-By: Claude …` line.
+- **Do not add the LLM/AI attribution to commit messages.**
 - **`git commit` is pre-authorized; `git push` is not.** When work is complete and the diff is reviewable, you may run `git add <specific files>` + `git commit` without asking — this is durable authorization. **Never `git push`, `git push --force`, or otherwise publish commits to a remote without an explicit per-action request from the user.** Same for any other remote-publishing action (PR creation, branch deletion on origin, etc.). Use sensible commit groupings for larger changes.
-- **`audits/`, `CLAUDE.md`, and `.claude/` are all gitignored.** Don't try to git-add them; treat audit files as durable scratch.
+- **`audits/`, and `.claude/` are all gitignored.** Don't try to git-add them; treat audit files as durable scratch.
 - Always keep **code readability and long-term maintenance** in mind.
 - Adhere to **SOLID and DRY principles**.
 - Use **best practices** and **language standards** (idiomatic Rust, `clippy` clean, `rustfmt`-formatted).
