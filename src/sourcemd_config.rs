@@ -36,6 +36,32 @@ impl Db {
     }
 }
 
+/// One row of the `batch` table, for the web UI.
+#[derive(Debug, Clone)]
+pub struct BatchInfo {
+    pub id: i64,
+    pub user: String,
+    pub name: String,
+    pub date_created: String,
+    pub last_action: String,
+    pub status: String,
+    pub overview: String,
+    pub qs_temporary_batch_id: String,
+}
+
+/// One row of the `command` table, for the web UI.
+#[derive(Debug, Clone)]
+pub struct CommandInfo {
+    pub id: i64,
+    pub batch_id: i64,
+    pub serial_number: i64,
+    pub mode: String,
+    pub identifier: String,
+    pub status: String,
+    pub note: String,
+    pub q: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceMD {
     running_batch_ids: DashSet<i64>,
@@ -184,7 +210,7 @@ impl SourceMD {
 
     pub async fn set_batch_finished(&self, batch_id: i64) -> Result<()> {
         info!(batch_id, "marking batch finished");
-        self.set_batch_status("DONE", batch_id).await
+        self.apply_batch_status("DONE", batch_id).await
     }
 
     pub async fn check_batch_not_stopped(&self, batch_id: i64) -> Result<()> {
@@ -200,7 +226,7 @@ impl SourceMD {
         Ok(())
     }
 
-    async fn set_batch_status(&self, status: &str, batch_id: i64) -> Result<()> {
+    async fn apply_batch_status(&self, status: &str, batch_id: i64) -> Result<()> {
         let mut conn = self.conn().await?;
         let mut txn = conn
             .start_transaction(TxOpts::default())
@@ -336,6 +362,110 @@ impl SourceMD {
         Ok(())
     }
 
+    /// Lists batches, newest/most relevant first.
+    pub async fn list_batches(
+        &self,
+        user: Option<&str>,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<BatchInfo>> {
+        let mut conn = self.conn().await?;
+        let sql = if user.is_some() {
+            r#"SELECT id,`user`,name,date_created,last_action,status,overview,qs_temporary_batch_id
+               FROM batch WHERE `user`=?
+               ORDER BY FIELD(status,'TODO','RUNNING','STOPPED','DONE'),last_action DESC
+               LIMIT ? OFFSET ?"#
+        } else {
+            r#"SELECT id,`user`,name,date_created,last_action,status,overview,qs_temporary_batch_id
+               FROM batch
+               ORDER BY FIELD(status,'TODO','RUNNING','STOPPED','DONE'),last_action DESC
+               LIMIT ? OFFSET ?"#
+        };
+        let rows: Vec<my::Row> = if let Some(user) = user {
+            conn.exec(sql, (user, limit, offset)).await
+        } else {
+            conn.exec(sql, (limit, offset)).await
+        }
+        .map_err(|e| Error::query("list_batches", e))?;
+        Ok(rows.into_iter().map(BatchInfo::from_row).collect())
+    }
+
+    /// Loads one batch, or `None` if it does not exist.
+    pub async fn get_batch_info(&self, batch_id: i64) -> Result<Option<BatchInfo>> {
+        let mut conn = self.conn().await?;
+        let sql = r#"SELECT id,`user`,name,date_created,last_action,status,overview,qs_temporary_batch_id
+                     FROM batch WHERE id=?"#;
+        let row: Option<my::Row> = conn
+            .exec_first(sql, (batch_id,))
+            .await
+            .map_err(|e| Error::query(format!("get_batch_info: batch {batch_id}"), e))?;
+        Ok(row.map(BatchInfo::from_row))
+    }
+
+    /// Lists the commands of a batch in execution order.
+    pub async fn list_commands(&self, batch_id: i64) -> Result<Vec<CommandInfo>> {
+        let mut conn = self.conn().await?;
+        let sql = r#"SELECT id,batch_id,serial_number,mode,identifier,status,note,q
+                     FROM command WHERE batch_id=? ORDER BY serial_number"#;
+        let rows: Vec<my::Row> = conn
+            .exec(sql, (batch_id,))
+            .await
+            .map_err(|e| Error::query(format!("list_commands: batch {batch_id}"), e))?;
+        Ok(rows.into_iter().map(CommandInfo::from_row).collect())
+    }
+
+    /// Creates a batch and returns its ID.
+    pub async fn create_batch(&self, user: &str, name: &str) -> Result<i64> {
+        let now = self.timestamp();
+        let mut conn = self.conn().await?;
+        conn.exec_drop(
+            r#"INSERT INTO batch (`user`,date_created,name,last_action) VALUES (?,?,?,?)"#,
+            (user, &now, name, &now),
+        )
+        .await
+        .map_err(|e| Error::query("create_batch: insert", e))?;
+        conn.last_insert_id()
+            .map(|id| id as i64)
+            .ok_or(Error::NoInsertId {
+                operation: "create_batch".to_string(),
+            })
+    }
+
+    /// Appends a command to a batch. Empty identifiers are refused.
+    pub async fn add_command(&self, batch_id: i64, mode: &str, identifier: &str) -> Result<()> {
+        let identifier = identifier.trim();
+        if identifier.is_empty() {
+            return Err(Error::EmptyIdentifier);
+        }
+        let mut conn = self.conn().await?;
+        let max_serial: Option<i64> = conn
+            .exec_first(
+                "SELECT MAX(serial_number) FROM command WHERE batch_id=?",
+                (batch_id,),
+            )
+            .await
+            .map_err(|e| {
+                Error::query(format!("add_command: max serial for batch {batch_id}"), e)
+            })?;
+        let serial_number = max_serial.unwrap_or(0) + 1;
+        conn.exec_drop(
+            r#"INSERT INTO command (batch_id,serial_number,mode,identifier,status)
+               VALUES (?,?,?,?, 'TODO')"#,
+            (batch_id, serial_number, mode, identifier),
+        )
+        .await
+        .map_err(|e| Error::query(format!("add_command: batch {batch_id}"), e))?;
+        Ok(())
+    }
+
+    /// Sets a batch status, for the start/stop buttons.
+    pub async fn set_batch_status(&self, batch_id: i64, status: &str) -> Result<()> {
+        if !matches!(status, "TODO" | "RUNNING" | "STOPPED" | "DONE") {
+            return Err(Error::InvalidBatchStatus(status.to_string()));
+        }
+        self.apply_batch_status(status, batch_id).await
+    }
+
     /// Initialise the MySQL pool used by the bot loop.
     ///
     /// `ini_file` is the same path the user passes via `--config` — it must
@@ -399,6 +529,54 @@ impl SourceMD {
             }
         }
         Ok(mw_api)
+    }
+}
+
+impl BatchInfo {
+    fn from_row(row: my::Row) -> Self {
+        Self {
+            id: row_i64(&row, "id"),
+            user: row_string(&row, "user"),
+            name: row_string(&row, "name"),
+            date_created: row_string(&row, "date_created"),
+            last_action: row_string(&row, "last_action"),
+            status: row_string(&row, "status"),
+            overview: row_string(&row, "overview"),
+            qs_temporary_batch_id: row_string(&row, "qs_temporary_batch_id"),
+        }
+    }
+}
+
+impl CommandInfo {
+    fn from_row(row: my::Row) -> Self {
+        Self {
+            id: row_i64(&row, "id"),
+            batch_id: row_i64(&row, "batch_id"),
+            serial_number: row_i64(&row, "serial_number"),
+            mode: row_string(&row, "mode"),
+            identifier: row_string(&row, "identifier"),
+            status: row_string(&row, "status"),
+            note: row_string(&row, "note"),
+            q: row_string(&row, "q"),
+        }
+    }
+}
+
+fn row_string(row: &my::Row, column: &str) -> String {
+    match &row[column] {
+        my::Value::Bytes(bytes) => String::from_utf8_lossy(bytes).to_string(),
+        my::Value::Int(value) => value.to_string(),
+        my::Value::UInt(value) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn row_i64(row: &my::Row, column: &str) -> i64 {
+    match &row[column] {
+        my::Value::Int(value) => *value,
+        my::Value::UInt(value) => *value as i64,
+        my::Value::Bytes(bytes) => String::from_utf8_lossy(bytes).parse().unwrap_or_default(),
+        _ => 0,
     }
 }
 

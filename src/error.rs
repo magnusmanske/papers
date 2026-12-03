@@ -154,6 +154,21 @@ pub enum Error {
         canonical: String,
     },
 
+    /// A database insert did not return an ID.
+    #[error("{operation}: no insert ID returned")]
+    NoInsertId {
+        /// What was being inserted.
+        operation: String,
+    },
+
+    /// A batch status is not one of the supported states.
+    #[error("invalid batch status: {0}")]
+    InvalidBatchStatus(String),
+
+    /// A command identifier is empty.
+    #[error("empty command identifier")]
+    EmptyIdentifier,
+
     /// Two author records carry different Wikidata items and cannot merge.
     #[error("Cannot merge authors with different Wikidata items {first:?} and {second:?}")]
     ConflictingAuthorItems {
