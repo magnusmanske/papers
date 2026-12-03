@@ -20,6 +20,16 @@ use crate::{
 /// The SourceMD tool's database on ToolsDB
 const DATABASE: &str = "s52680__sourcemd_batches_p";
 
+/// ToolsDB credentials from the environment, when both variables are set and
+/// non-empty.
+fn toolsdb_env_credentials_from(var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    let non_empty = |name| var(name).filter(|value| !value.is_empty());
+    Some((
+        non_empty("TOOL_TOOLSDB_USER")?,
+        non_empty("TOOL_TOOLSDB_PASSWORD")?,
+    ))
+}
+
 /// How long to wait for a database connection
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -498,16 +508,19 @@ impl SourceMD {
     }
 
     async fn open_database(&mut self, ini_file: &str, database: &str) -> Result<()> {
-        let pool = ToolsDbPool::builder()
-            .my_cnf_path(ini_file)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(|e| {
-                Error::connection(
-                    format!("reading the database credentials from '{ini_file}'"),
-                    e,
-                )
-            })?;
+        let mut builder = ToolsDbPool::builder().connect_timeout(CONNECT_TIMEOUT);
+        // Toolforge buildservice pods expose ToolsDB credentials as
+        // environment variables. Prefer them over the ini file, which (for the
+        // web process) only needs a `[user]` section for the MediaWiki login.
+        if toolsdb_env_credentials_from(|name| std::env::var(name).ok()).is_none() {
+            builder = builder.my_cnf_path(ini_file);
+        }
+        let pool = builder.build().map_err(|e| {
+            Error::connection(
+                format!("reading the database credentials from '{ini_file}'"),
+                e,
+            )
+        })?;
         info!(server = %pool.server(), database, "MySQL pool created");
         self.db = Some(Db {
             pool,
@@ -1030,6 +1043,30 @@ mod live_db_tests {
         writeln!(f, "[tunnels]").unwrap();
         writeln!(f, "toolsdb = {}", creds.port).unwrap();
         f
+    }
+
+    #[test]
+    fn toolsdb_env_credentials_need_both_variables() {
+        let both = |name: &str| match name {
+            "TOOL_TOOLSDB_USER" => Some("u".to_string()),
+            "TOOL_TOOLSDB_PASSWORD" => Some("p".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            toolsdb_env_credentials_from(both),
+            Some(("u".to_string(), "p".to_string()))
+        );
+        let missing_password = |name: &str| match name {
+            "TOOL_TOOLSDB_USER" => Some("u".to_string()),
+            _ => None,
+        };
+        assert!(toolsdb_env_credentials_from(missing_password).is_none());
+        let empty = |name: &str| match name {
+            "TOOL_TOOLSDB_USER" => Some("u".to_string()),
+            "TOOL_TOOLSDB_PASSWORD" => Some(String::new()),
+            _ => None,
+        };
+        assert!(toolsdb_env_credentials_from(empty).is_none());
     }
 
     // === restart_batch =================================================
