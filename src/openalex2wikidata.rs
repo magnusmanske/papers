@@ -55,7 +55,7 @@ impl OpenAlex2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for OpenAlex2Wikidata {
     fn name(&self) -> &str {
         "OpenAlex2Wikidata"

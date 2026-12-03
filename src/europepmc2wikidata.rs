@@ -64,7 +64,7 @@ impl EuropePMC2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for EuropePMC2Wikidata {
     fn name(&self) -> &str {
         "EuropePMC2Wikidata"

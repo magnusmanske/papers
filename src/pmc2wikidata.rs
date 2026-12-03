@@ -108,7 +108,7 @@ impl PMC2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for PMC2Wikidata {
     fn name(&self) -> &str {
         "PMC2Wikidata"

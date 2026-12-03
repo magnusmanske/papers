@@ -121,7 +121,7 @@ pub fn parse_date(date_str: &str) -> Option<(u32, Option<u8>, Option<u8>)> {
     Some((year, month, day))
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 pub trait ScientificPublicationAdapter {
     // You will need to implement these yourself
 
@@ -618,7 +618,7 @@ mod tests {
         }
     }
 
-    #[async_trait(?Send)]
+    #[async_trait]
     impl ScientificPublicationAdapter for TestAdapter {
         fn name(&self) -> &str {
             "test"

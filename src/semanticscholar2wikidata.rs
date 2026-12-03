@@ -64,7 +64,7 @@ impl Semanticscholar2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for Semanticscholar2Wikidata {
     fn name(&self) -> &str {
         "Semanticscholar2Wikidata"

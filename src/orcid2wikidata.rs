@@ -146,7 +146,7 @@ impl Orcid2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for Orcid2Wikidata {
     fn name(&self) -> &str {
         "Orcid2Wikidata"

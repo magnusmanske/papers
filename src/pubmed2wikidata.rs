@@ -155,7 +155,7 @@ impl Pubmed2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for Pubmed2Wikidata {
     fn name(&self) -> &str {
         "Pubmed2Wikidata"

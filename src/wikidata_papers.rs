@@ -19,7 +19,7 @@ use crate::{
     *,
 };
 
-pub type Spas = Box<dyn ScientificPublicationAdapter + Sync>;
+pub type Spas = Box<dyn ScientificPublicationAdapter + Send + Sync>;
 
 lazy_static! {
     static ref SNAK_REMOVE_STATEMENT: Snak = Snak::new_no_value("P2093", SnakDataType::String);
@@ -1497,7 +1497,7 @@ mod tests {
         author_cache: HashMap<String, String>,
     }
 
-    #[async_trait::async_trait(?Send)]
+    #[async_trait::async_trait]
     impl crate::scientific_publication_adapter::ScientificPublicationAdapter for FakeGrowingAdapter {
         fn name(&self) -> &str {
             "FakeGrowingAdapter"
@@ -1822,7 +1822,7 @@ mod tests {
         author_cache: HashMap<String, String>,
     }
 
-    #[async_trait::async_trait(?Send)]
+    #[async_trait::async_trait]
     impl ScientificPublicationAdapter for FakeJournalAdapter {
         fn name(&self) -> &str {
             "FakeJournalAdapter"
@@ -1857,7 +1857,7 @@ mod tests {
         author_cache: HashMap<String, String>,
     }
 
-    #[async_trait::async_trait(?Send)]
+    #[async_trait::async_trait]
     impl ScientificPublicationAdapter for FakeAuthorAdapter {
         fn name(&self) -> &str {
             "FakeAuthorAdapter"

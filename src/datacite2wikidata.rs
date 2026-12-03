@@ -74,7 +74,7 @@ impl DataCite2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for DataCite2Wikidata {
     fn name(&self) -> &str {
         "DataCite2Wikidata"

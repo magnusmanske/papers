@@ -55,7 +55,7 @@ impl Arxiv2Wikidata {
     }
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for Arxiv2Wikidata {
     fn name(&self) -> &str {
         "Arxiv2Wikidata"

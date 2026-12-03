@@ -86,7 +86,7 @@ fn parse_crossref_date(issued: &PartialDate) -> Option<(u32, Option<u8>, Option<
     Some((year, month, day))
 }
 
-#[async_trait(?Send)]
+#[async_trait]
 impl ScientificPublicationAdapter for Crossref2Wikidata {
     fn name(&self) -> &str {
         "Crossref2Wikidata"
