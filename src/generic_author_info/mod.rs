@@ -223,24 +223,34 @@ impl GenericAuthorInfo {
             .map(|s| s.to_string())
     }
 
+    /// Enriches an **existing** author item.
+    ///
+    /// Only adds the external IDs we actually have and, if missing, an
+    /// English label. It deliberately does not touch descriptions,
+    /// `P31` or `P106`: those are creation-time decisions, and changing
+    /// them on an existing item risks mislabelling a person or
+    /// duplicating an occupation.
     pub fn amend_author_item(&self, item: &mut Entity) {
-        // Set the best name as label if the item doesn't already have
-        // one. Previously this also pushed alternative_names as Wikidata
-        // aliases, gated by an `add_aliases()` const fn that always
-        // returned `false` ("Seems to go wrong more than it goes right").
-        // The dead alias-push branches were removed as P3 polish; the
-        // `alternative_names` field is still populated by `merge_from`
-        // because tests observe it, but it no longer flows into the item.
         if let Some(name) = self.pick_best_label() {
             if item.label_in_locale("en").is_none() {
                 item.set_label(LocaleString::new("en", &name));
             }
         }
+        self.add_external_ids(item);
+    }
 
-        item.descriptions_mut()
-            .push(LocaleString::new("en", "researcher"));
+    /// Initialises a **new** author item.
+    ///
+    /// This is the only place that sets a description, `P31=Q5` and
+    /// `P106=researcher`.
+    pub fn initialize_author_item(&self, item: &mut Entity) {
+        self.amend_author_item(item);
 
-        // Human
+        if !item.descriptions().iter().any(|d| d.language() == "en") {
+            item.descriptions_mut()
+                .push(LocaleString::new("en", "researcher"));
+        }
+
         if !item.has_target_entity("P31", "Q5") {
             item.add_claim(Statement::new_normal(
                 Snak::new_item("P31", "Q5"),
@@ -249,7 +259,6 @@ impl GenericAuthorInfo {
             ));
         }
 
-        // Researcher
         if !item.has_claims_with_property("P106") {
             item.add_claim(Statement::new_normal(
                 Snak::new_item("P106", "Q1650915"),
@@ -257,12 +266,24 @@ impl GenericAuthorInfo {
                 vec![],
             ));
         }
+    }
 
-        // External IDs
+    fn add_external_ids(&self, item: &mut Entity) {
         for (prop, id) in &self.prop2id {
             let existing = item.values_for_property(prop);
             let to_check = Value::StringValue(id.to_string());
             if existing.contains(&to_check) {
+                continue;
+            }
+            // Do not add a second, conflicting value for an external ID.
+            // If the item already has a value we cannot prove is the same,
+            // leave it alone; a wrong identifier is worse than a missing one.
+            if !existing.is_empty() {
+                tracing::warn!(
+                    property = %prop,
+                    new_value = %id,
+                    "existing external ID differs; not adding a conflicting value"
+                );
                 continue;
             }
             let statement = Statement::new_normal(
@@ -290,17 +311,51 @@ impl GenericAuthorInfo {
             return ret;
         }
 
-        // Use search
+        // Use search. A multiple match or a lookup failure is not an
+        // invitation to create a new item.
         for (prop, id) in &ret.prop2id {
-            if let Some(q) = cache.get(prop, id).await {
-                ret.wikidata_item = Some(q);
-                return ret;
+            match cache.lookup(prop, id).await {
+                crate::wikidata_string_cache::Lookup::Unique(q) => {
+                    ret.wikidata_item = Some(q);
+                    return ret;
+                }
+                crate::wikidata_string_cache::Lookup::NotFound => {}
+                crate::wikidata_string_cache::Lookup::Multiple(items) => {
+                    tracing::warn!(
+                        property = %prop,
+                        id = %id,
+                        candidates = ?items,
+                        "author identifier is ambiguous; not creating a new item"
+                    );
+                    return ret;
+                }
+                crate::wikidata_string_cache::Lookup::Error(e) => {
+                    tracing::warn!(
+                        property = %prop,
+                        id = %id,
+                        error = %e,
+                        "author identifier lookup failed; not creating a new item"
+                    );
+                    return ret;
+                }
             }
+        }
+
+        // Creating an author item is only allowed from a unique external
+        // identifier, and in practice only ORCID is strong enough. A name
+        // alone, or a catalogue ID we cannot match, must stay a P2093.
+        if !ret.prop2id.contains_key("P496") {
+            tracing::warn!(
+                name = ?ret.name,
+                properties = ?ret.prop2id.keys().collect::<Vec<_>>(),
+                "refusing to create author item without ORCID"
+            );
+            return ret;
         }
 
         // Labels/aliases
         let mut item = Entity::new_empty_item();
-        ret.amend_author_item(&mut item);
+        ret.initialize_author_item(&mut item);
 
         // Create new item and use its ID. On API error we degrade to
         // `None` so the outer best-effort flow can still proceed; the

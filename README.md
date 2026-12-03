@@ -34,10 +34,13 @@ echo '10.2147/JMDH.S446508' | cargo run --release -- papers
 ### `ans` (author name string, P2093)
 
 Processes `STDIN` as author QIDs, one per line. Gets all P50 and P2093 co-authors for each author.
-For each P2093 co-author on at least 2 papers, it will
+For each P2093 co-author on at least 2 papers, it will change it to P50 only when the
+name identifies exactly one candidate; ambiguous names are left as P2093.
 
-- change it to P50 if there is a P50 co-author with the same name already
-- create a new author item if this name does not have a search hit, and change it to the new P50 author
+It does **not** create author items from names. A missing search hit is not evidence
+that the person does not exist, and name-only creation produced organizations and
+namesake duplicates. Author items are created only from a unique external identifier
+(in practice, ORCID) by the `authors` command.
 
 ```
 echo 'Q13520818' | cargo run --release -- ans

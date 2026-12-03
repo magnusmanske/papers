@@ -311,8 +311,9 @@ pub trait ScientificPublicationAdapter {
     ) {
         self.update_work_item_with_title(publication_id, item);
         self.update_work_item_with_property(publication_id, item);
-        self.update_work_item_with_journal(publication_id, item)
-            .await;
+        // `P1433` is resolved by `WikidataPapers`, where the Wikidata
+        // string cache is available. Do not add a journal here: an ISSN
+        // lookup needs the cache and must require exactly one match.
         self.update_work_item_with_volume(publication_id, item);
         self.update_work_item_with_issue(publication_id, item);
         self.update_work_item_with_publication_date(publication_id, item);
@@ -391,7 +392,7 @@ pub trait ScientificPublicationAdapter {
             // Add title
             match item.label_in_locale(language) {
                 Some(t) => titles.retain(|x| !titles_are_equal(x, t)), /* Title exists,
-                * remove from title
+                 * remove from title
                  * list */
                 None => item.set_label(LocaleString::new("en", &titles.swap_remove(0))), /* No title, add and remove from title list */
             }
@@ -415,27 +416,6 @@ pub trait ScientificPublicationAdapter {
                         self.reference(),
                     ))
                 }
-            }
-        }
-    }
-
-    async fn update_work_item_with_journal(
-        &self,
-        publication_id: &str,
-        item: &mut Entity,
-        // cdn_cache_control_cache: Arc<WikidataStringCache>,
-    ) {
-        if item.has_claims_with_property("P1433") {
-            return;
-        }
-        if let Some(_issn) = self.get_work_issn(publication_id) {
-            let r = Some("".to_string()); // cache.issn2q(&issn).await;
-            if let Some(q) = r {
-                item.add_claim(Statement::new_normal(
-                    Snak::new_item("P1433", &q),
-                    vec![],
-                    self.reference(),
-                ))
             }
         }
     }

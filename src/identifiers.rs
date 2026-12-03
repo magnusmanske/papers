@@ -91,12 +91,54 @@ pub struct GenericWorkIdentifier {
     id: String,
 }
 
+/// Normalizes a DOI, or returns `None` if it is not a plausible DOI.
+///
+/// DOIs are case-insensitive, so the result is uppercased. The DOI prefix
+/// must be `10.` followed by 4-9 digits, then `/` and a non-empty suffix.
+/// Whitespace, control characters, quotes, angle brackets and backslashes
+/// are rejected: they are either invalid in a DOI or a sign that the value
+/// came from mangled HTML/CSV. A trailing slash is deliberately preserved;
+/// `10.x/y` and `10.x/y/` are different DOIs.
+pub fn normalize_doi(doi: &str) -> Option<String> {
+    lazy_static::lazy_static! {
+        static ref RE_DOI: Regex = Regex::new(r"^10\.\d{4,9}/\S+$").expect("RE_DOI");
+    }
+    let mut s = doi.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+    ] {
+        if s.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        {
+            s = &s[prefix.len()..];
+            break;
+        }
+    }
+    let s = s.trim();
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\\'))
+    {
+        return None;
+    }
+    if !RE_DOI.is_match(s) {
+        return None;
+    }
+    Some(s.to_uppercase())
+}
+
 impl GenericWorkIdentifier {
     pub fn new_prop(prop: IdProp, id: &str) -> Self {
         let id = match &prop {
-            IdProp::DOI => id.to_uppercase(), // DOIs are always uppercase
+            // Invalid DOIs become empty, which `is_legit()` rejects. Never
+            // pass an unvalidated DOI through to a search or an edit.
+            IdProp::DOI => normalize_doi(id).unwrap_or_default(),
             IdProp::SemanticScholar => id.to_lowercase(), /* Semantic Scholar IDs are always
-            * lowercase */
+             * lowercase */
             _other => id.to_string(),
         };
         Self {
@@ -118,18 +160,17 @@ impl GenericWorkIdentifier {
     }
 
     /// Parses a free-form identifier string into zero or more
-    /// `GenericWorkIdentifier`s. Recognises DOIs (`xx/yy`), PubMed IDs
-    /// (digits only) and PMC IDs (`PMCnnn`). Q-items are intentionally
+    /// `GenericWorkIdentifier`s. Recognises valid DOIs (`10.x/y`), PubMed
+    /// IDs (digits only) and PMC IDs (`PMCnnn`). Q-items are intentionally
     /// excluded; callers handle those separately.
     pub fn parse_ids_from_str(s: &str) -> Vec<Self> {
         lazy_static::lazy_static! {
-            static ref RE_DOI:   Regex = Regex::new(r#"^(.+/.+)$"#).expect("RE_DOI");
-            static ref RE_PMID:  Regex = Regex::new(r#"^(\d+)$"#).expect("RE_PMID");
-            static ref RE_PMCID: Regex = Regex::new(r#"^(PMC\d+)$"#).expect("RE_PMCID");
+            static ref RE_PMID:  Regex = Regex::new(r"^(\d+)$").expect("RE_PMID");
+            static ref RE_PMCID: Regex = Regex::new(r"^(PMC\d+)$").expect("RE_PMCID");
         }
         let mut ids = vec![];
-        if let Some(x) = RE_DOI.captures(s).and_then(|c| c.get(1)) {
-            ids.push(Self::new_prop(IdProp::DOI, x.as_str()));
+        if let Some(doi) = normalize_doi(s) {
+            ids.push(Self::new_prop(IdProp::DOI, &doi));
         }
         if let Some(x) = RE_PMID.captures(s).and_then(|c| c.get(1)) {
             ids.push(Self::new_prop(IdProp::PMID, x.as_str()));
@@ -343,10 +384,64 @@ mod tests {
 
     #[test]
     fn parse_ids_from_str_doi_with_slash_only() {
-        // A slash-containing string should be recognised as a DOI
+        // A slash alone is not enough: the DOI prefix is required.
         let ids = GenericWorkIdentifier::parse_ids_from_str("a/b");
-        assert!(ids
-            .iter()
-            .any(|id| id.work_type() == &GenericWorkType::Property(IdProp::DOI)));
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn normalize_doi_accepts_and_uppercases() {
+        assert_eq!(
+            normalize_doi("10.1234/fooBar").as_deref(),
+            Some("10.1234/FOOBAR")
+        );
+        assert_eq!(
+            normalize_doi("  https://doi.org/10.1234/fooBar  ").as_deref(),
+            Some("10.1234/FOOBAR")
+        );
+        assert_eq!(
+            normalize_doi("http://dx.doi.org/10.1234/fooBar").as_deref(),
+            Some("10.1234/FOOBAR")
+        );
+        assert_eq!(
+            normalize_doi("doi:10.1234/fooBar").as_deref(),
+            Some("10.1234/FOOBAR")
+        );
+    }
+
+    #[test]
+    fn normalize_doi_preserves_trailing_slash() {
+        assert_eq!(
+            normalize_doi("10.1641/B580303/").as_deref(),
+            Some("10.1641/B580303/")
+        );
+        assert_ne!(
+            normalize_doi("10.1641/B580303/"),
+            normalize_doi("10.1641/B580303")
+        );
+    }
+
+    #[test]
+    fn normalize_doi_rejects_invalid_forms() {
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "10.12/x",          // prefix too short
+            "10.1234/",         // empty suffix
+            "10.1234/foo bar",  // whitespace
+            "10.1234/foo\"bar", // quote
+            "10.1234/foo<bar",  // angle bracket
+            "10.1234/foo\nbar", // control character
+        ] {
+            assert_eq!(normalize_doi(bad), None, "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn new_prop_rejects_invalid_doi_by_making_it_non_legit() {
+        let gwi = GenericWorkIdentifier::new_prop(IdProp::DOI, "a/b");
+        assert!(!gwi.is_legit());
+        assert_eq!(gwi.id(), "");
     }
 }

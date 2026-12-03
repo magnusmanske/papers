@@ -121,30 +121,112 @@ fn create_author_statement_in_paper_item() {
 }
 
 #[test]
-fn amend_author_item() {
+fn initialize_author_item_sets_creation_fields() {
     let mut ga = GenericAuthorInfo::new();
     ga.name = Some("Magnus Manske".to_string());
     ga.alternative_names.push("HM Manske".to_string());
     ga.prop2id
         .insert("P496".to_string(), "1234-5678-1234-5678".to_string());
     let mut item = Entity::new_empty_item();
-    ga.amend_author_item(&mut item);
+    ga.initialize_author_item(&mut item);
     assert_eq!(item.label_in_locale("en"), Some("Magnus Manske"));
     // Note: alternative_names are no longer pushed as Wikidata aliases
     // (the dead add_aliases() const fn was removed). The field stays
     // populated as test-observable state via merge_from.
     assert!(
         item.aliases().is_empty(),
-        "amend_author_item should not push aliases anymore"
+        "initialize_author_item should not push aliases anymore"
     );
-    assert_eq!(*item.claims()[0].main_snak(), Snak::new_item("P31", "Q5"));
+    assert!(
+        item.claims()
+            .iter()
+            .any(|s| *s.main_snak() == Snak::new_item("P31", "Q5")),
+        "new author item must be a human"
+    );
+    assert!(
+        item.claims()
+            .iter()
+            .any(|s| *s.main_snak() == Snak::new_item("P106", "Q1650915")),
+        "new author item must have the researcher occupation"
+    );
+    assert!(
+        item.claims()
+            .iter()
+            .any(|s| *s.main_snak() == Snak::new_external_id("P496", "1234-5678-1234-5678")),
+        "new author item must carry the ORCID"
+    );
+    assert!(
+        item.descriptions().iter().any(|d| d.language() == "en"),
+        "new author item should get a description"
+    );
+}
+
+#[test]
+fn amend_author_item_does_not_touch_existing_description_or_occupation() {
+    let mut item = Entity::new_empty_item();
+    item.descriptions_mut()
+        .push(LocaleString::new("en", "mathematician"));
+    item.add_claim(Statement::new_normal(
+        Snak::new_item("P106", "Q170790"),
+        vec![],
+        vec![],
+    ));
+
+    let mut ga = GenericAuthorInfo::new();
+    ga.name = Some("Magnus Manske".to_string());
+    ga.prop2id
+        .insert("P496".to_string(), "1234-5678-1234-5678".to_string());
+    ga.amend_author_item(&mut item);
+
     assert_eq!(
-        *item.claims()[1].main_snak(),
-        Snak::new_item("P106", "Q1650915")
+        item.descriptions()
+            .iter()
+            .find(|d| d.language() == "en")
+            .map(|d| d.value()),
+        Some("mathematician"),
+        "existing description must be preserved"
     );
     assert_eq!(
-        *item.claims()[2].main_snak(),
-        Snak::new_external_id("P496", "1234-5678-1234-5678")
+        item.claims()
+            .iter()
+            .filter(|s| s.main_snak().property() == "P106")
+            .count(),
+        1,
+        "amend must not add a second occupation"
+    );
+    assert!(
+        item.claims()
+            .iter()
+            .any(|s| *s.main_snak() == Snak::new_external_id("P496", "1234-5678-1234-5678")),
+        "requested external ID must be added"
+    );
+    assert!(
+        !item.has_claims_with_property("P31"),
+        "amend must not add P31 to an existing item"
+    );
+}
+
+#[test]
+fn amend_author_item_does_not_add_conflicting_external_id() {
+    let mut item = Entity::new_empty_item();
+    item.add_claim(Statement::new_normal(
+        Snak::new_external_id("P496", "0000-0000-0000-0001"),
+        vec![],
+        vec![],
+    ));
+
+    let mut ga = GenericAuthorInfo::new();
+    ga.prop2id
+        .insert("P496".to_string(), "0000-0000-0000-0002".to_string());
+    ga.amend_author_item(&mut item);
+
+    assert_eq!(
+        item.claims()
+            .iter()
+            .filter(|s| s.main_snak().property() == "P496")
+            .count(),
+        1,
+        "amend must not add a conflicting external ID"
     );
 }
 

@@ -32,6 +32,26 @@ lazy_static! {
 /// to finish naturally.
 pub(crate) const MAX_ID_DISCOVERY_PASSES: usize = 8;
 
+/// What the identifiers of one command resolve to on Wikidata.
+///
+/// Callers must not treat `Ambiguous`, `Conflict`, or `Unavailable` as
+/// "create a new item". They are data/operational problems to surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemResolution {
+    /// None of the identifiers matched an item.
+    None,
+    /// All identifiers agree on exactly one item.
+    One(String),
+    /// One or more identifiers matched several items.
+    Ambiguous(Vec<String>),
+    /// Identifiers matched different items, e.g. DOI → Q1, PMID → Q2.
+    /// Each tuple is `(property, identifier, item)`.
+    Conflict(Vec<(String, String, String)>),
+    /// At least one lookup failed. Do not create or update.
+    /// Each tuple is `(property, identifier)`.
+    Unavailable(Vec<(String, String)>),
+}
+
 pub struct EditResult {
     q: String,
     edited: bool,
@@ -169,6 +189,27 @@ impl WikidataPapers {
         if Self::get_p50s_from_item(item).contains(&format!("Q{}", author_q)) {
             return; // Had that author already
         }
+
+        // Only act when the name string identifies exactly one P2093 on
+        // this paper. Replacing all occurrences with the same person is a
+        // classic same-name error.
+        let matching = item
+            .claims()
+            .iter()
+            .filter(|statement| statement.property() == "P2093")
+            .filter_map(GenericAuthorInfo::new_from_statement)
+            .filter(|author| author.name() == Some(asn))
+            .count();
+        if matching != 1 {
+            tracing::warn!(
+                paper = %item.id(),
+                author_name = asn,
+                occurrences = matching,
+                "refusing to replace a non-unique P2093 name string"
+            );
+            return;
+        }
+
         item.claims_mut()
             .par_iter_mut()
             .filter(|statement| statement.property() == "P2093")
@@ -204,6 +245,23 @@ impl WikidataPapers {
         let p50 = Self::get_p50s_from_item(item);
         let mut used_candidates: HashSet<usize> = HashSet::new();
 
+        // If a name occurs more than once on the paper, a name-only match
+        // cannot tell the people apart. Require the same P1545 list
+        // number in that case; otherwise leave the P2093 alone.
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for statement in item.claims() {
+            if statement.property() != "P2093" {
+                continue;
+            }
+            if let Some(author) = GenericAuthorInfo::new_from_statement(statement) {
+                if let Some(name) = author.name() {
+                    *name_counts
+                        .entry(Self::normalize_author_name(name))
+                        .or_default() += 1;
+                }
+            }
+        }
+
         for statement in item.claims_mut().iter_mut() {
             if statement.property() != "P2093" {
                 continue;
@@ -220,6 +278,27 @@ impl WikidataPapers {
                 Some(q) => q,
                 None => continue,
             };
+
+            let duplicate_name = author
+                .name()
+                .map(|name| {
+                    name_counts
+                        .get(&Self::normalize_author_name(name))
+                        .copied()
+                        .unwrap_or_default()
+                        > 1
+                })
+                .unwrap_or(false);
+            if duplicate_name {
+                let same_list_number = matches!(
+                    (author.list_number(), authors[candidate].list_number()),
+                    (Some(a), Some(b)) if a == b
+                );
+                if !same_list_number {
+                    continue;
+                }
+            }
+
             if p50.iter().any(|s| s == q) || used_candidates.contains(&candidate) {
                 // Author already has P50 or candidate already used; remove redundant P2093
                 Self::remove_p2093_statement(statement);
@@ -230,6 +309,15 @@ impl WikidataPapers {
         }
 
         Self::remove_statements_with_no_value(item);
+    }
+
+    fn normalize_author_name(name: &str) -> String {
+        // Case- and word-order-insensitive. "Giorgio Alimonti" and
+        // "Alimonti Giorgio" are the same ambiguous name for matching
+        // purposes, so they require list-number evidence.
+        let mut parts: Vec<&str> = name.split_whitespace().collect();
+        parts.sort_unstable();
+        parts.join(" ").to_lowercase()
     }
 
     pub fn create_or_update_author_statements(
@@ -283,6 +371,9 @@ impl WikidataPapers {
         mw_api: Arc<RwLock<Api>>,
     ) -> Result<()> {
         let mut authors: Vec<GenericAuthorInfo> = vec![];
+        // Collect journal candidates from every adapter; only add P1433 if
+        // all sources that produced one agree.
+        let mut journal_candidates: Vec<(String, Vec<Reference>)> = vec![];
         for adapter_id in 0..self.adapters.len() {
             let publication_id = match self.adapters[adapter_id]
                 .publication_id_from_item(item)
@@ -308,6 +399,56 @@ impl WikidataPapers {
             // Authors
             let authors2 = adapter.get_author_list(&publication_id).await;
             self.merge_authors(&mut authors, &authors2);
+
+            // Journal (P1433): resolve the ISSN through the cache, and only
+            // if it identifies exactly one item. Zero, multiple, or a
+            // lookup error means "add nothing".
+            if let Some(issn) = self.adapters[adapter_id].get_work_issn(&publication_id) {
+                match self.cache.issn2q(&issn).await {
+                    crate::wikidata_string_cache::Lookup::Unique(q) => {
+                        if !journal_candidates.iter().any(|(known, _)| known == &q) {
+                            journal_candidates.push((q, self.adapters[adapter_id].reference()));
+                        }
+                    }
+                    crate::wikidata_string_cache::Lookup::NotFound => {}
+                    crate::wikidata_string_cache::Lookup::Multiple(items) => {
+                        tracing::warn!(
+                            issn,
+                            candidates = ?items,
+                            "ISSN resolves to multiple journals; not adding P1433"
+                        );
+                    }
+                    crate::wikidata_string_cache::Lookup::Error(e) => {
+                        tracing::warn!(
+                            issn,
+                            error = %e,
+                            "ISSN lookup failed; not adding P1433"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Only add P1433 when there is exactly one candidate across all
+        // sources. A disagreement means we do not know the journal.
+        if !item.has_claims_with_property("P1433") {
+            match journal_candidates.len() {
+                1 => {
+                    let (q, reference) = journal_candidates.remove(0);
+                    item.add_claim(Statement::new_normal(
+                        Snak::new_item("P1433", &q),
+                        vec![],
+                        reference,
+                    ));
+                }
+                0 => {}
+                n => {
+                    tracing::warn!(
+                        candidates = ?journal_candidates.iter().map(|(q, _)| q).collect::<Vec<_>>(),
+                        "journal sources disagree ({n} candidates); not adding P1433"
+                    );
+                }
+            }
         }
 
         // Set P31 (instance of) based on work type from adapters, if not already set.
@@ -404,9 +545,38 @@ impl WikidataPapers {
         if ids.is_empty() {
             return Ok(None);
         }
-        let items = match self.testing {
-            true => vec![],
-            false => self.get_items_for_ids(ids).await,
+        let resolution = match self.testing {
+            true => ItemResolution::None,
+            false => self.resolve_items_for_ids(ids).await,
+        };
+        let items: Vec<String> = match resolution {
+            ItemResolution::None => vec![],
+            ItemResolution::One(q) => vec![q],
+            ItemResolution::Ambiguous(items) => {
+                return Err(Error::AmbiguousIdentifier {
+                    identifier: ids
+                        .iter()
+                        .map(|id| format!("{}={}", id.work_type(), id.id()))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    items,
+                });
+            }
+            ItemResolution::Conflict(details) => {
+                return Err(Error::ConflictingIdentifiers {
+                    details: format!("{details:?}"),
+                });
+            }
+            ItemResolution::Unavailable(identifiers) => {
+                return Err(Error::IdentifierLookup {
+                    identifier: identifiers
+                        .iter()
+                        .map(|(prop, id)| format!("{prop}={id}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    reason: "one or more identifier lookups failed".to_string(),
+                });
+            }
         };
         self.create_or_update_item_from_items(mw_api, ids, &items)
             .await
@@ -579,25 +749,69 @@ impl WikidataPapers {
         ids.iter().filter(|id| id.is_legit()).cloned().collect()
     }
 
-    pub async fn get_items_for_ids(&self, ids: &Vec<GenericWorkIdentifier>) -> Vec<String> {
-        let mut items: Vec<String> = vec![];
+    /// Resolves a list of identifiers to zero, one, or conflicting items.
+    ///
+    /// This is the safety gate before any create/update. It never picks a
+    /// "first" item: multiple matches or different items across identifiers
+    /// are returned as ambiguity/conflict so the caller can refuse to write.
+    pub async fn resolve_items_for_ids(&self, ids: &[GenericWorkIdentifier]) -> ItemResolution {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut by_item: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        let mut unavailable = Vec::new();
+
         for id in ids {
-            let r = match id.work_type() {
-                GenericWorkType::Property(prop) => self.cache.get(prop.as_str(), id.id()).await,
-                GenericWorkType::Item => Some(id.id().to_owned()),
+            let (prop, key) = match id.work_type() {
+                GenericWorkType::Property(prop) => (prop.as_str().to_string(), id.id().to_string()),
+                GenericWorkType::Item => ("Q".to_string(), id.id().to_string()),
             };
-            if let Some(q) = r {
-                items.push(q)
+            if prop == "Q" {
+                if crate::identifiers::is_qid(&key) {
+                    by_item
+                        .entry(key)
+                        .or_default()
+                        .push((prop, id.id().to_string()));
+                } else {
+                    unavailable.push((prop, id.id().to_string()));
+                }
+                continue;
+            }
+            match self.cache.lookup(&prop, &key).await {
+                crate::wikidata_string_cache::Lookup::Unique(q) => {
+                    by_item.entry(q).or_default().push((prop, key));
+                }
+                crate::wikidata_string_cache::Lookup::NotFound => {}
+                crate::wikidata_string_cache::Lookup::Multiple(items) => {
+                    ambiguous.extend(items);
+                }
+                crate::wikidata_string_cache::Lookup::Error(e) => {
+                    tracing::warn!(prop, key, error = %e, "identifier lookup failed");
+                    unavailable.push((prop, key));
+                }
             }
         }
-        // CPU work: sort + dedup on potentially large identifier list
-        tokio::task::spawn_blocking(move || {
+
+        if !unavailable.is_empty() {
+            return ItemResolution::Unavailable(unavailable);
+        }
+        if !ambiguous.is_empty() {
+            let mut items: Vec<String> = ambiguous.into_iter().collect();
             items.sort();
-            items.dedup();
-            items
-        })
-        .await
-        .unwrap_or_default()
+            return ItemResolution::Ambiguous(items);
+        }
+        match by_item.len() {
+            0 => ItemResolution::None,
+            1 => ItemResolution::One(by_item.into_keys().next().unwrap_or_default()),
+            _ => ItemResolution::Conflict(
+                by_item
+                    .into_iter()
+                    .flat_map(|(q, ids)| {
+                        ids.into_iter().map(move |(prop, id)| (prop, id, q.clone()))
+                    })
+                    .collect(),
+            ),
+        }
     }
 
     pub fn entities_mut(&mut self) -> &mut entity_container::EntityContainer {
@@ -703,10 +917,9 @@ mod tests {
         )
     }
 
-    /// Helper: create a WikidataPapers with no adapters (for unit testing).
-    /// Uses a wiremock server for the MediaWiki API so no real network calls
-    /// are made.
-    async fn make_wdp() -> WikidataPapers {
+    /// Helper: create a WikidataPapers with no adapters (for unit testing)
+    /// and return the wiremock server so tests can add search mocks.
+    async fn make_wdp_with_server() -> (WikidataPapers, wiremock::MockServer) {
         use wiremock::{
             matchers::{method, query_param},
             Mock, MockServer, ResponseTemplate,
@@ -731,9 +944,16 @@ mod tests {
                 .unwrap(),
         ));
         let cache = Arc::new(WikidataStringCache::new(mw_api));
-        // mock_server is intentionally dropped here: the tests below do not
-        // make any further HTTP calls, so the server is no longer needed.
-        WikidataPapers::new(cache)
+        (WikidataPapers::new(cache), mock_server)
+    }
+
+    /// Helper: create a WikidataPapers with no adapters (for unit testing).
+    /// Uses a wiremock server for the MediaWiki API so no real network calls
+    /// are made.
+    async fn make_wdp() -> WikidataPapers {
+        // The server is dropped here; tests using `make_wdp` do not make
+        // further HTTP calls.
+        make_wdp_with_server().await.0
     }
 
     fn get_string_qualifier(statement: &Statement, property: &str) -> Option<String> {
@@ -982,7 +1202,7 @@ mod tests {
             self.counter += 1;
             vec![GenericWorkIdentifier::new_prop(
                 crate::identifiers::IdProp::DOI,
-                &format!("10.0/test{n}"),
+                &format!("10.9999/test{n}"),
             )]
         }
     }
@@ -1000,7 +1220,7 @@ mod tests {
 
         let initial = vec![GenericWorkIdentifier::new_prop(
             crate::identifiers::IdProp::DOI,
-            "10.0/initial",
+            "10.9999/initial",
         )];
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1033,11 +1253,11 @@ mod tests {
         let mut wdp = make_wdp().await;
         let initial = vec![GenericWorkIdentifier::new_prop(
             crate::identifiers::IdProp::DOI,
-            "10.0/a",
+            "10.9999/a",
         )];
         let ids = wdp.update_from_paper_ids(&initial).await;
         assert_eq!(ids.len(), 1);
-        assert_eq!(ids[0].id(), "10.0/A");
+        assert_eq!(ids[0].id(), "10.9999/A");
     }
 
     #[tokio::test]
@@ -1046,7 +1266,7 @@ mod tests {
         // those must not survive into the output set.
         let mut wdp = make_wdp().await;
         let initial = vec![
-            GenericWorkIdentifier::new_prop(crate::identifiers::IdProp::DOI, "10.0/legit"),
+            GenericWorkIdentifier::new_prop(crate::identifiers::IdProp::DOI, "10.9999/legit"),
             GenericWorkIdentifier::new_prop(crate::identifiers::IdProp::DOI, ""),
             GenericWorkIdentifier::new_prop(crate::identifiers::IdProp::DOI, "0"),
         ];
@@ -1056,7 +1276,7 @@ mod tests {
             1,
             "expected only the legit DOI to survive; got {ids:?}"
         );
-        assert_eq!(ids[0].id(), "10.0/LEGIT");
+        assert_eq!(ids[0].id(), "10.9999/LEGIT");
     }
 
     // === P2-T2: merge_authors ===============================================
@@ -1250,6 +1470,304 @@ mod tests {
         assert_eq!(
             p2093_count, 1,
             "nameless author with same name as a Q-item author still gets a P2093"
+        );
+    }
+
+    // === P0-1: journal resolution / P0-3: item resolution ================
+
+    const SEARCH_Q1: &str = r#"{"batchcomplete":"","query":{"search":[{"title":"Q1"}]}}"#;
+    const SEARCH_Q2: &str = r#"{"batchcomplete":"","query":{"search":[{"title":"Q2"}]}}"#;
+    const SEARCH_MULTI: &str =
+        r#"{"batchcomplete":"","query":{"search":[{"title":"Q1"},{"title":"Q2"}]}}"#;
+
+    struct FakeJournalAdapter {
+        issn: String,
+        author_cache: HashMap<String, String>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl ScientificPublicationAdapter for FakeJournalAdapter {
+        fn name(&self) -> &str {
+            "FakeJournalAdapter"
+        }
+        fn author_cache(&self) -> &HashMap<String, String> {
+            &self.author_cache
+        }
+        fn author_cache_mut(&mut self) -> &mut HashMap<String, String> {
+            &mut self.author_cache
+        }
+        fn publication_property(&self) -> Option<crate::identifiers::IdProp> {
+            Some(crate::identifiers::IdProp::DOI)
+        }
+        async fn publication_id_from_item(&mut self, item: &Entity) -> Option<String> {
+            item.claims().iter().find_map(|statement| {
+                if statement.property() != "P356" {
+                    return None;
+                }
+                match statement.main_snak().data_value().as_ref()?.value() {
+                    Value::StringValue(doi) => Some(doi.to_string()),
+                    _ => None,
+                }
+            })
+        }
+        fn get_work_issn(&self, _publication_id: &str) -> Option<String> {
+            Some(self.issn.clone())
+        }
+        async fn update_statements_for_publication_id(&self, _: &str, _: &mut Entity) {}
+    }
+
+    fn doi_item(doi: &str) -> Entity {
+        let mut item = Entity::new_empty_item();
+        item.add_claim(Statement::new_normal(
+            Snak::new_external_id("P356", doi),
+            vec![],
+            vec![],
+        ));
+        item
+    }
+
+    async fn dummy_api(
+        server: &wiremock::MockServer,
+    ) -> Arc<tokio::sync::RwLock<wikibase::mediawiki::api::Api>> {
+        Arc::new(tokio::sync::RwLock::new(
+            wikibase::mediawiki::api::Api::new(&server.uri())
+                .await
+                .unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn journal_added_only_when_issn_is_unique() {
+        let (mut wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P236=1234-5678", SEARCH_Q1)
+            .await;
+        wdp.add_adapter(Box::new(FakeJournalAdapter {
+            issn: "1234-5678".to_string(),
+            author_cache: HashMap::new(),
+        }));
+        let mut item = doi_item("10.9999/a");
+        let api = dummy_api(&server).await;
+        wdp.update_item_from_adapters(&mut item, &mut HashMap::new(), api)
+            .await
+            .unwrap();
+        assert!(
+            item.claims().iter().any(|s| {
+                s.property() == "P1433"
+                    && matches!(s.main_snak().data_value().as_ref().map(|d| d.value()), Some(Value::Entity(e)) if e.id() == "Q1")
+            }),
+            "expected P1433=Q1, got {:?}",
+            item.claims()
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_not_added_when_sources_disagree() {
+        let (mut wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P236=1234-5678", SEARCH_Q1)
+            .await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P236=8765-4321", SEARCH_Q2)
+            .await;
+        wdp.add_adapter(Box::new(FakeJournalAdapter {
+            issn: "1234-5678".to_string(),
+            author_cache: HashMap::new(),
+        }));
+        wdp.add_adapter(Box::new(FakeJournalAdapter {
+            issn: "8765-4321".to_string(),
+            author_cache: HashMap::new(),
+        }));
+        let mut item = doi_item("10.9999/a");
+        let api = dummy_api(&server).await;
+        wdp.update_item_from_adapters(&mut item, &mut HashMap::new(), api)
+            .await
+            .unwrap();
+        assert!(
+            !item.has_claims_with_property("P1433"),
+            "disagreeing journals must not pick one: {:?}",
+            item.claims()
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_not_added_when_issn_is_ambiguous() {
+        let (mut wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(
+            &server,
+            "haswbstatement:P236=1234-5678",
+            SEARCH_MULTI,
+        )
+        .await;
+        wdp.add_adapter(Box::new(FakeJournalAdapter {
+            issn: "1234-5678".to_string(),
+            author_cache: HashMap::new(),
+        }));
+        let mut item = doi_item("10.9999/a");
+        let api = dummy_api(&server).await;
+        wdp.update_item_from_adapters(&mut item, &mut HashMap::new(), api)
+            .await
+            .unwrap();
+        assert!(
+            !item.has_claims_with_property("P1433"),
+            "ambiguous ISSN must not produce P1433: {:?}",
+            item.claims()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_items_for_ids_unique_returns_one() {
+        let (wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P356=10.9999/a", SEARCH_Q1)
+            .await;
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        assert_eq!(
+            wdp.resolve_items_for_ids(&ids).await,
+            ItemResolution::One("Q1".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_items_for_ids_conflicting_identifiers() {
+        let (wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P356=10.9999/a", SEARCH_Q1)
+            .await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P698=123", SEARCH_Q2).await;
+        let ids = vec![
+            GenericWorkIdentifier::new_prop(crate::identifiers::IdProp::DOI, "10.9999/a"),
+            GenericWorkIdentifier::new_prop(crate::identifiers::IdProp::PMID, "123"),
+        ];
+        match wdp.resolve_items_for_ids(&ids).await {
+            ItemResolution::Conflict(details) => {
+                assert_eq!(details.len(), 2, "{details:?}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_items_for_ids_ambiguous_identifier() {
+        let (wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(
+            &server,
+            "haswbstatement:P356=10.9999/a",
+            SEARCH_MULTI,
+        )
+        .await;
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        assert_eq!(
+            wdp.resolve_items_for_ids(&ids).await,
+            ItemResolution::Ambiguous(vec!["Q1".to_string(), "Q2".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_items_for_ids_lookup_error_is_unavailable() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (wdp, server) = make_wdp_with_server().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        assert!(matches!(
+            wdp.resolve_items_for_ids(&ids).await,
+            ItemResolution::Unavailable(_)
+        ));
+    }
+
+    // === P0-6: same-name author disambiguation ==========================
+
+    #[tokio::test]
+    async fn ambiguous_same_name_requires_list_number() {
+        let wdp = make_wdp().await;
+        let mut item = Entity::new_empty_item();
+        item.add_claim(make_p2093("John Smith", "1"));
+        item.add_claim(make_p2093("John Smith", "2"));
+
+        let mut author = GenericAuthorInfo::new();
+        author.set_name(Some("John Smith".to_string()));
+        author.set_wikidata_item(Some("Q1".to_string()));
+        author.set_list_number(Some("1".to_string()));
+
+        wdp.update_author_statements(&[author], &mut item);
+
+        let p50_count = item
+            .claims()
+            .iter()
+            .filter(|s| s.property() == "P50")
+            .count();
+        let p2093_count = item
+            .claims()
+            .iter()
+            .filter(|s| s.property() == "P2093")
+            .count();
+        assert_eq!(
+            p50_count, 1,
+            "only the matching list number may be converted"
+        );
+        assert_eq!(
+            p2093_count, 1,
+            "the other same-name P2093 must be left alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_same_name_without_list_numbers_is_not_matched() {
+        let wdp = make_wdp().await;
+        let mut item = Entity::new_empty_item();
+        for _ in 0..2 {
+            item.add_claim(Statement::new_normal(
+                Snak::new_string("P2093", "John Smith"),
+                vec![],
+                vec![],
+            ));
+        }
+
+        let mut author = GenericAuthorInfo::new();
+        author.set_name(Some("John Smith".to_string()));
+        author.set_wikidata_item(Some("Q1".to_string()));
+
+        wdp.update_author_statements(&[author], &mut item);
+
+        assert!(!item.has_claims_with_property("P50"));
+        assert_eq!(
+            item.claims()
+                .iter()
+                .filter(|s| s.property() == "P2093")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn update_author_name_statement_refuses_duplicate_name() {
+        let wdp = make_wdp().await;
+        let mut item = Entity::new_empty_item();
+        item.add_claim(make_p2093("John Smith", "1"));
+        item.add_claim(make_p2093("John Smith", "2"));
+
+        let mut author = GenericAuthorInfo::new();
+        author.set_name(Some("John Smith".to_string()));
+        author.set_wikidata_item(Some("Q1".to_string()));
+
+        wdp.update_author_name_statement("John Smith", &author, &mut item);
+
+        assert!(!item.has_claims_with_property("P50"));
+        assert_eq!(
+            item.claims()
+                .iter()
+                .filter(|s| s.property() == "P2093")
+                .count(),
+            2
         );
     }
 }

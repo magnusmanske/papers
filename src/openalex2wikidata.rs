@@ -467,15 +467,15 @@ mod tests {
     async fn get_identifier_list_batches_doi_fetches() {
         let fetcher = Arc::new(MockJsonFetcher::new());
         // GenericWorkIdentifier::new_prop uppercases DOIs.
-        let url_a = "https://api.openalex.org/works/doi:10.1/A";
-        let url_b = "https://api.openalex.org/works/doi:10.1/B";
-        fetcher.add_response(url_a, json!({"doi": "https://doi.org/10.1/A"}));
-        fetcher.add_response(url_b, json!({"doi": "https://doi.org/10.1/B"}));
+        let url_a = "https://api.openalex.org/works/doi:10.9999/A";
+        let url_b = "https://api.openalex.org/works/doi:10.9999/B";
+        fetcher.add_response(url_a, json!({"doi": "https://doi.org/10.9999/A"}));
+        fetcher.add_response(url_b, json!({"doi": "https://doi.org/10.9999/B"}));
         let mut adapter = OpenAlex2Wikidata::new(fetcher.clone());
 
         let inputs = vec![
-            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.1/a"),
-            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.1/b"),
+            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.9999/a"),
+            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.9999/b"),
         ];
         let _ = adapter.get_identifier_list(&inputs).await;
         let captured = fetcher.captured_urls();

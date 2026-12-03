@@ -36,6 +36,34 @@ impl WikidataStringValue {
 
 type WikidataStringHash = HashMap<String, WikidataStringValue>;
 
+/// The result of looking up a property value in Wikidata.
+///
+/// "Not found" and "lookup failed" are deliberately distinct: callers must
+/// not create a new item when the API was merely unavailable, and must not
+/// pick an arbitrary item when the identifier is ambiguous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// Exactly one item matched.
+    Unique(String),
+    /// The search succeeded and returned no items.
+    NotFound,
+    /// Several items matched. For a unique identifier this is a data
+    /// conflict, not a choice.
+    Multiple(Vec<String>),
+    /// The search itself failed. Do not cache, and do not create.
+    Error(String),
+}
+
+impl Lookup {
+    /// The item only if the lookup was unique.
+    pub fn unique(self) -> Option<String> {
+        match self {
+            Lookup::Unique(q) => Some(q),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WikidataStringCache {
     cache: Arc<tokio::sync::RwLock<HashMap<String, WikidataStringHash>>>,
@@ -54,23 +82,32 @@ impl WikidataStringCache {
         }
     }
 
-    /// Gets an item ID for the property/key
-    /// Uses search to find it if it's not in the cache
-    pub async fn get(&self, property: &str, key: &str) -> Option<String> {
+    /// Looks up an item ID for the property/key.
+    ///
+    /// Uses the cache when possible; otherwise searches Wikidata. Only
+    /// `Unique` and `NotFound` results are cached. `Multiple` and `Error`
+    /// are returned to the caller and never cached as a single item or as
+    /// a negative result.
+    pub async fn lookup(&self, property: &str, key: &str) -> Lookup {
         let key = self.fix_key(key);
         self.ensure_property(property).await;
-        let (ret, do_search) = match self.cache.write().await.get_mut(property)?.get_mut(&key) {
-            Some(ret) => {
-                ret.update_timestamp();
-                (ret.key(), false)
-            }
-            None => (None, true),
+
+        let cached = {
+            let mut cache = self.cache.write().await;
+            cache.get_mut(property).and_then(|hash| {
+                hash.get_mut(&key).map(|value| {
+                    value.update_timestamp();
+                    value.key()
+                })
+            })
         };
-        if do_search {
-            self.search(property, &key).await
-        } else {
-            ret
+        if let Some(key) = cached {
+            return match key {
+                Some(q) => Lookup::Unique(q),
+                None => Lookup::NotFound,
+            };
         }
+        self.search(property, &key).await
     }
 
     /// Set the key/q tuple for a property
@@ -86,9 +123,9 @@ impl WikidataStringCache {
         self.prune_property(property).await;
     }
 
-    /// Convenience wrapper
-    pub async fn issn2q(&self, issn: &str) -> Option<String> {
-        self.get("P236", issn).await
+    /// Convenience wrapper for ISSN → journal item.
+    pub async fn issn2q(&self, issn: &str) -> Lookup {
+        self.lookup("P236", issn).await
     }
 
     fn fix_key(&self, key: &str) -> String {
@@ -142,23 +179,48 @@ impl WikidataStringCache {
         }
     }
 
-    /// Searches for items with a specific property/key
-    /// Stores result in cache, and returns it
-    /// Stores/returns None if no result found
-    /// Stores/returns the first result, if multiple found
-    async fn search(&self, property: &str, key: &str) -> Option<String> {
-        let ret = match self
+    /// Searches for items with a specific property/key.
+    ///
+    /// A successful zero/one result is cached. A multiple result is a data
+    /// conflict and is not cached; an API error is not cached either, so a
+    /// later call can retry instead of creating a duplicate item.
+    async fn search(&self, property: &str, key: &str) -> Lookup {
+        match self
             .search_wikibase(
                 &format!("haswbstatement:{}={}", property, key),
                 self.mw_api.clone(),
             )
             .await
         {
-            Ok(items) => items.first().map(|s| s.to_string()), // Picking first one, if several
-            Err(_) => None,
-        };
-        self.set(property, key, ret.to_owned()).await;
-        ret
+            Ok(mut items) => {
+                items.sort();
+                items.dedup();
+                match items.len() {
+                    0 => {
+                        self.set(property, key, None).await;
+                        Lookup::NotFound
+                    }
+                    1 => {
+                        let q = items.remove(0);
+                        self.set(property, key, Some(q.clone())).await;
+                        Lookup::Unique(q)
+                    }
+                    _ => {
+                        tracing::warn!(
+                            property,
+                            key,
+                            candidates = ?items,
+                            "identifier lookup returned multiple items; refusing to pick one"
+                        );
+                        Lookup::Multiple(items)
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(property, key, error = %e, "identifier lookup failed");
+                Lookup::Error(e.to_string())
+            }
+        }
     }
 }
 
@@ -167,7 +229,8 @@ mod tests {
     use std::{thread, time::Duration};
 
     use wikibase::mediawiki::api::Api;
-    use wiremock::MockServer;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::test_helpers::{add_search_mock, start_mediawiki_mock_server as start_mock_server};
@@ -175,6 +238,8 @@ mod tests {
     const SEARCH_Q46664291: &str = include_str!("../test_data/search_found_q46664291.json");
     const SEARCH_Q15757256: &str = include_str!("../test_data/search_found_q15757256.json");
     const SEARCH_EMPTY: &str = include_str!("../test_data/search_empty.json");
+    const SEARCH_MULTIPLE: &str =
+        r#"{"batchcomplete":"","query":{"search":[{"title":"Q1"},{"title":"Q2"}]}}"#;
 
     /// Creates an `Api` connected to the mock server.
     async fn mock_api(mock_server: &MockServer) -> Arc<tokio::sync::RwLock<Api>> {
@@ -235,13 +300,62 @@ mod tests {
         let wsc = WikidataStringCache::new(mock_api(&mock_server).await);
         assert_eq!(
             wsc.search("P698", "16116339").await,
-            Some("Q46664291".to_string())
+            Lookup::Unique("Q46664291".to_string())
         );
-        assert_eq!(wsc.search("P698", "not_a_valid_id").await, None);
+        assert_eq!(wsc.search("P698", "not_a_valid_id").await, Lookup::NotFound);
     }
 
     #[tokio::test]
-    async fn get_set() {
+    async fn search_multiple_is_not_cached() {
+        let mock_server = start_mock_server().await;
+        add_search_mock(
+            &mock_server,
+            "haswbstatement:P236=0000-0000",
+            SEARCH_MULTIPLE,
+        )
+        .await;
+        let wsc = WikidataStringCache::new(mock_api(&mock_server).await);
+        assert_eq!(
+            wsc.lookup("P236", "0000-0000").await,
+            Lookup::Multiple(vec!["Q1".to_string(), "Q2".to_string()])
+        );
+        assert!(
+            !wsc.cache
+                .read()
+                .await
+                .get("P236")
+                .unwrap()
+                .contains_key("0000-0000"),
+            "a multiple result must not be cached as a single item"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_error_is_not_cached() {
+        let mock_server = start_mock_server().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1..)
+            .mount(&mock_server)
+            .await;
+        let wsc = WikidataStringCache::new(mock_api(&mock_server).await);
+        assert!(matches!(
+            wsc.lookup("P236", "0000-0000").await,
+            Lookup::Error(_)
+        ));
+        assert!(
+            !wsc.cache
+                .read()
+                .await
+                .get("P236")
+                .unwrap()
+                .contains_key("0000-0000"),
+            "an API error must not be cached as not-found"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_set() {
         let mock_server = start_mock_server().await;
         add_search_mock(
             &mock_server,
@@ -257,18 +371,18 @@ mod tests {
         .await;
         let wsc = WikidataStringCache::new(mock_api(&mock_server).await);
         assert_eq!(
-            wsc.get("P698", "16116339").await,
-            Some("Q46664291".to_string())
+            wsc.lookup("P698", "16116339").await,
+            Lookup::Unique("Q46664291".to_string())
         );
-        assert_eq!(wsc.get("P698", "not_a_valid_id").await, None);
+        assert_eq!(wsc.lookup("P698", "not_a_valid_id").await, Lookup::NotFound);
         wsc.set("P698", "16116339", Some("foobar".to_string()))
             .await;
         assert_eq!(
-            wsc.get("P698", "16116339").await,
-            Some("foobar".to_string())
+            wsc.lookup("P698", "16116339").await,
+            Lookup::Unique("foobar".to_string())
         );
         wsc.set("P698", "16116339", None).await;
-        assert_eq!(wsc.get("P698", "16116339").await, None);
+        assert_eq!(wsc.lookup("P698", "16116339").await, Lookup::NotFound);
     }
 
     #[tokio::test]
@@ -287,8 +401,11 @@ mod tests {
         )
         .await;
         let wsc = WikidataStringCache::new(mock_api(&mock_server).await);
-        assert_eq!(wsc.issn2q("1351-5101").await, Some("Q15757256".to_string()));
-        assert_eq!(wsc.issn2q("nope-di-dope").await, None);
+        assert_eq!(
+            wsc.issn2q("1351-5101").await,
+            Lookup::Unique("Q15757256".to_string())
+        );
+        assert_eq!(wsc.issn2q("nope-di-dope").await, Lookup::NotFound);
     }
 
     #[tokio::test]

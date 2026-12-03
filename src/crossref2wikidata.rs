@@ -54,10 +54,15 @@ impl Crossref2Wikidata {
     }
 
     fn should_add_string(&self, s: &str) -> bool {
-        if s == "n/a" || s == "n/a-n/a" {
+        let s = s.trim();
+        if s.is_empty() || s == "0" {
             return false;
         }
-        true
+        if s.eq_ignore_ascii_case("n/a") || s.eq_ignore_ascii_case("n/a-n/a") {
+            return false;
+        }
+        // A value made only of punctuation/whitespace is not metadata.
+        s.chars().any(|c| c.is_alphanumeric())
     }
 }
 
@@ -347,10 +352,11 @@ mod tests {
     // === should_add_string ===
 
     #[test]
-    fn should_add_string_rejects_na() {
+    fn should_add_string_rejects_empty_and_na() {
         let c = Crossref2Wikidata::new();
-        assert!(!c.should_add_string("n/a"));
-        assert!(!c.should_add_string("n/a-n/a"));
+        for bad in ["", "   ", "0", "n/a", "N/A", "n/a-n/a", "N/A-N/A", "---"] {
+            assert!(!c.should_add_string(bad), "{bad:?} should be rejected");
+        }
     }
 
     #[test]
@@ -358,14 +364,8 @@ mod tests {
         let c = Crossref2Wikidata::new();
         assert!(c.should_add_string("1"));
         assert!(c.should_add_string("some-value"));
-        assert!(c.should_add_string("N/A")); // case-sensitive: uppercase is
-                                             // accepted
-    }
-
-    #[test]
-    fn should_add_string_accepts_empty_string() {
-        let c = Crossref2Wikidata::new();
-        assert!(c.should_add_string(""));
+        assert!(c.should_add_string(" 42 "));
+        assert!(c.should_add_string("e12345"));
     }
 
     #[test]

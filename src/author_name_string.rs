@@ -309,7 +309,15 @@ impl AuthorNameString {
             .await
             .ok()?;
         let author_q = if res.is_empty() {
-            self.create_new_author(ans, mw_api, cache).await
+            // "No search hit" is not proof that the person does not
+            // exist. Creating a human from a name alone is how
+            // organizations, namesake duplicates and search-index gaps
+            // become items. Leave the P2093 alone.
+            self.log(
+                1,
+                format!("NO AUTHOR ITEM FOR {ans}: name-only creation is disabled"),
+            );
+            None
         } else if res.len() == 1 {
             if let Some(author_qs) = name2author_qs.get(ans) {
                 if author_qs.len() == 1 {
@@ -405,22 +413,6 @@ impl AuthorNameString {
             labels.extend(bindings(&resp, "get_coauthor_qs")?.iter().cloned());
         }
         Ok(parse_coauthor_qs_bindings(&labels))
-    }
-
-    async fn create_new_author(
-        &self,
-        ans: &String,
-        mw_api: &Arc<RwLock<Api>>,
-        cache: &Arc<WikidataStringCache>,
-    ) -> Option<String> {
-        self.log(1, format!("CREATING AUTHOR {ans}"));
-        let mut author = GenericAuthorInfo::new();
-        author.set_name(Some(ans.clone()));
-        let author = author
-            .get_or_create_author_item(mw_api.clone(), cache.clone(), true)
-            .await;
-        self.log(1, format!("CREATED AUTHOR {ans} => {author:?}"));
-        Some(author.wikidata_item()?.to_string())
     }
 }
 
@@ -791,5 +783,26 @@ mod tests {
         );
         assert!(query.contains(r#"IN ("en", "mul")"#), "{query}");
         assert!(!query.contains("SERVICE"), "{query}");
+    }
+
+    #[tokio::test]
+    async fn get_or_create_author_does_not_create_from_name_alone() {
+        use crate::test_helpers::{add_search_mock, start_mediawiki_mock_server};
+
+        const SEARCH_EMPTY: &str = r#"{"batchcomplete":"","query":{"search":[]}}"#;
+
+        let server = start_mediawiki_mock_server().await;
+        add_search_mock(&server, "John Smith haswbstatement:P31=Q5", SEARCH_EMPTY).await;
+        let mw_api = Arc::new(RwLock::new(Api::new(&server.uri()).await.unwrap()));
+        let cache = Arc::new(WikidataStringCache::new(mw_api.clone()));
+        let ans = AuthorNameString::new(0, Arc::new(crate::http_client::MockJsonFetcher::new()));
+
+        let result = ans
+            .get_or_create_author(&"John Smith".to_string(), &cache, &mw_api, &HashMap::new())
+            .await;
+        assert!(
+            result.is_none(),
+            "a name with no search hit must not create an author item"
+        );
     }
 }

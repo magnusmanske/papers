@@ -440,36 +440,36 @@ mod tests {
         let fetcher = Arc::new(MockJsonFetcher::new());
         // GenericWorkIdentifier::new_prop uppercases DOIs on construction,
         // so the upstream URLs use the uppercase form.
-        let url_a = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:10.1/A&resulttype=core&format=json";
-        let url_b = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:10.1/B&resulttype=core&format=json";
+        let url_a = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:10.9999/A&resulttype=core&format=json";
+        let url_b = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:10.9999/B&resulttype=core&format=json";
         fetcher.add_response(
             url_a,
             json!({"resultList": {"result": [
-                {"doi": "10.1/A", "pmid": "111"}
+                {"doi": "10.9999/A", "pmid": "111"}
             ]}}),
         );
         fetcher.add_response(
             url_b,
             json!({"resultList": {"result": [
-                {"doi": "10.1/B", "pmcid": "PMC222"}
+                {"doi": "10.9999/B", "pmcid": "PMC222"}
             ]}}),
         );
         let mut adapter = EuropePMC2Wikidata::new(fetcher.clone());
 
         let inputs = vec![
-            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.1/a"),
-            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.1/b"),
+            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.9999/a"),
+            GenericWorkIdentifier::new_prop(IdProp::DOI, "10.9999/b"),
         ];
         let out = adapter.get_identifier_list(&inputs).await;
 
         let captured = fetcher.captured_urls();
         assert!(
-            captured.iter().any(|u| u.contains("DOI:10.1/A")),
-            "expected DOI:10.1/A in captured URLs, got {captured:?}"
+            captured.iter().any(|u| u.contains("DOI:10.9999/A")),
+            "expected DOI:10.9999/A in captured URLs, got {captured:?}"
         );
         assert!(
-            captured.iter().any(|u| u.contains("DOI:10.1/B")),
-            "expected DOI:10.1/B in captured URLs, got {captured:?}"
+            captured.iter().any(|u| u.contains("DOI:10.9999/B")),
+            "expected DOI:10.9999/B in captured URLs, got {captured:?}"
         );
 
         // Output contains the PMID/PMCID we mocked.

@@ -119,6 +119,31 @@ pub enum Error {
     #[error("not a Q-id: {0}")]
     InvalidQid(String),
 
+    /// One identifier matched several Wikidata items.
+    #[error("identifier '{identifier}' resolves to multiple items: {items:?}")]
+    AmbiguousIdentifier {
+        /// The identifiers supplied by the command.
+        identifier: String,
+        /// The candidate items.
+        items: Vec<String>,
+    },
+
+    /// Several identifiers resolved to different Wikidata items.
+    #[error("identifiers resolve to different items: {details}")]
+    ConflictingIdentifiers {
+        /// `(property, identifier, item)` triples, formatted for the log.
+        details: String,
+    },
+
+    /// Looking up an identifier failed. This is not "not found".
+    #[error("could not look up identifier '{identifier}': {reason}")]
+    IdentifierLookup {
+        /// The identifier(s) that could not be looked up.
+        identifier: String,
+        /// The underlying reason.
+        reason: String,
+    },
+
     /// Two author records carry different Wikidata items and cannot merge.
     #[error("Cannot merge authors with different Wikidata items {first:?} and {second:?}")]
     ConflictingAuthorItems {

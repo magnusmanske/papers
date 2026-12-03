@@ -226,13 +226,26 @@ impl ScientificPublicationAdapter for Pubmed2Wikidata {
     }
 
     fn get_work_titles(&self, publication_id: &str) -> Vec<LocaleString> {
-        let title = self
+        let article = self
             .get_cached_publication_from_id(publication_id)
             .and_then(|w| w.medline_citation.as_ref())
-            .and_then(|c| c.article.as_ref())
-            .and_then(|a| a.title.as_ref());
-        match title {
-            Some(t) => vec![LocaleString::new("en", t)],
+            .and_then(|c| c.article.as_ref());
+        let article = match article {
+            Some(article) => article,
+            None => return vec![],
+        };
+
+        // PubMed uses ISO 639-2 codes ("eng", "ger", "fre", …). We only
+        // have a reliable Wikidata locale tag for English; for other
+        // languages, leave the title to a language-aware adapter rather
+        // than mislabelling it as English.
+        let language = article.language.as_deref().unwrap_or("eng");
+        if language != "eng" && language != "en" {
+            return vec![];
+        }
+
+        match article.title.as_ref() {
+            Some(title) => vec![LocaleString::new("en", title)],
             None => vec![],
         }
     }
@@ -577,6 +590,27 @@ mod tests {
         assert_eq!(titles.len(), 1);
         assert_eq!(titles[0].value(), "A Test Paper Title");
         assert_eq!(titles[0].language(), "en");
+    }
+
+    #[test]
+    fn get_work_titles_skips_non_english_articles() {
+        let mut pm = Pubmed2Wikidata::new();
+        pm.work_cache.insert(
+            "1".to_string(),
+            PubmedArticle {
+                medline_citation: Some(MedlineCitation {
+                    pmid: 1,
+                    article: Some(Article {
+                        title: Some("Ein deutscher Titel".to_string()),
+                        language: Some("ger".to_string()),
+                        ..Article::new()
+                    }),
+                    ..MedlineCitation::new()
+                }),
+                pubmed_data: None,
+            },
+        );
+        assert!(pm.get_work_titles("1").is_empty());
     }
 
     #[test]
