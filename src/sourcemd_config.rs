@@ -478,8 +478,26 @@ impl SourceMD {
         self.init_database(ini_file, DATABASE).await
     }
 
+    /// Opens the database pool for a web process, without the bot's
+    /// startup reset of `RUNNING` batches.
+    pub async fn init_web(&mut self, ini_file: &str) -> Result<()> {
+        self.open_database(ini_file, DATABASE).await
+    }
+
     /// `init()` with the database to use, so tests can use their own
     async fn init_database(&mut self, ini_file: &str, database: &str) -> Result<()> {
+        self.open_database(ini_file, database).await?;
+        let mut conn = self.conn().await?;
+        conn.exec_drop(
+            r#"UPDATE `batch` SET `status`='TODO' WHERE status='RUNNING'"#,
+            (),
+        )
+        .await
+        .map_err(|e| Error::query("resetting RUNNING batches to TODO on startup", e))?;
+        Ok(())
+    }
+
+    async fn open_database(&mut self, ini_file: &str, database: &str) -> Result<()> {
         let pool = ToolsDbPool::builder()
             .my_cnf_path(ini_file)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -495,13 +513,6 @@ impl SourceMD {
             pool,
             database: database.to_string(),
         });
-        let mut conn = self.conn().await?;
-        conn.exec_drop(
-            r#"UPDATE `batch` SET `status`='TODO' WHERE status='RUNNING'"#,
-            (),
-        )
-        .await
-        .map_err(|e| Error::query("resetting RUNNING batches to TODO on startup", e))?;
         Ok(())
     }
 

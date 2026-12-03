@@ -180,6 +180,38 @@ impl GenericWorkIdentifier {
         }
         ids
     }
+
+    /// Parses a SourceMD command identifier.
+    ///
+    /// This accepts the plain forms handled by [`Self::parse_ids_from_str`]
+    /// plus the JSON object produced by the ORCID batch action:
+    /// `{"doi": ..., "pmid": ..., "pmc"/"pmcid": ...}`.
+    pub fn parse_ids_from_command(s: &str) -> Vec<Self> {
+        let mut ids = Self::parse_ids_from_str(s);
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(s) {
+            for (key, prop) in [
+                ("doi", IdProp::DOI),
+                ("pmid", IdProp::PMID),
+                ("pmc", IdProp::PMCID),
+                ("pmcid", IdProp::PMCID),
+            ] {
+                if let Some(id) = value[key].as_str() {
+                    let id = id
+                        .trim()
+                        .strip_prefix("doi:")
+                        .unwrap_or(id)
+                        .trim()
+                        .strip_prefix("PMCID:")
+                        .unwrap_or(id)
+                        .trim();
+                    if !id.is_empty() {
+                        ids.push(Self::new_prop(prop, id));
+                    }
+                }
+            }
+        }
+        ids
+    }
 }
 
 /// Returns `true` if `id` consists entirely of ASCII digits (i.e. is a raw
@@ -361,6 +393,16 @@ mod tests {
             ids[0].work_type(),
             &GenericWorkType::Property(IdProp::PMCID)
         );
+    }
+
+    #[test]
+    fn parse_ids_from_command_accepts_json() {
+        let ids = GenericWorkIdentifier::parse_ids_from_command(
+            r#"{"doi":"10.9999/foo","pmid":"123","pmcid":"PMC456"}"#,
+        );
+        assert!(ids.iter().any(|id| id.id() == "10.9999/FOO"));
+        assert!(ids.iter().any(|id| id.id() == "123"));
+        assert!(ids.iter().any(|id| id.id() == "PMC456"));
     }
 
     #[test]
