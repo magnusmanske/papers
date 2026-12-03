@@ -247,6 +247,11 @@ pub trait ScientificPublicationAdapter {
         None
     }
 
+    /// Returns a page (or page range) string, or None
+    fn get_page(&self, _publication_id: &str) -> Option<String> {
+        None
+    }
+
     /// Returns the publication date, or None
     fn get_publication_date(&self, _publication_id: &str) -> Option<(u32, Option<u8>, Option<u8>)> {
         None
@@ -316,6 +321,7 @@ pub trait ScientificPublicationAdapter {
         // lookup needs the cache and must require exactly one match.
         self.update_work_item_with_volume(publication_id, item);
         self.update_work_item_with_issue(publication_id, item);
+        self.update_work_item_with_page(publication_id, item);
         self.update_work_item_with_publication_date(publication_id, item);
         self.update_work_item_with_language(publication_id, item)
             .await;
@@ -354,6 +360,19 @@ pub trait ScientificPublicationAdapter {
         if let Some(issue) = self.get_issue(publication_id) {
             item.add_claim(Statement::new_normal(
                 Snak::new_string("P433", &issue),
+                vec![],
+                self.reference(),
+            ))
+        }
+    }
+
+    fn update_work_item_with_page(&self, publication_id: &str, item: &mut Entity) {
+        if item.has_claims_with_property("P304") {
+            return;
+        }
+        if let Some(page) = self.get_page(publication_id) {
+            item.add_claim(Statement::new_normal(
+                Snak::new_string("P304", &page),
                 vec![],
                 self.reference(),
             ))

@@ -60,8 +60,9 @@ on Wikidata *before* it is configured. Until then, leave
   (`src/sourcemd_bot.rs`), which does not implement the old
   “match ORCID authors to existing `P50` authors and add `P496`” step.
   This is a feature gap, not a safety bug.
-- **PubMed page (`P304`) is not extracted.** Crossref sets it; PubMed
-  does not.
+- **PubMed page (`P304`): fixed.** The PubMed adapter's `get_page` reads
+  `article.pagination` (`MedlinePgn`), and the default update path now adds
+  `P304` when absent.
 - **Structured dry-run: fixed.** `WikidataPapers::preview_from_ids` /
   `preview_from_q` return a `Preview` with the resolution, proposed diff and
   claim count without writing or creating author items. The `papers` CLI

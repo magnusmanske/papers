@@ -379,6 +379,20 @@ impl ScientificPublicationAdapter for Pubmed2Wikidata {
             .map(|s| s.to_string())
     }
 
+    fn get_page(&self, publication_id: &str) -> Option<String> {
+        self.get_cached_publication_from_id(publication_id)?
+            .medline_citation
+            .as_ref()?
+            .article
+            .as_ref()?
+            .pagination
+            .iter()
+            .find_map(|pagination| match pagination {
+                Pagination::MedlinePgn(page) if !page.is_empty() => Some(page.clone()),
+                Pagination::MedlinePgn(_) => None,
+            })
+    }
+
     async fn do_cache_work(&mut self, publication_id: &str) -> Option<String> {
         let pub_id_u64 = publication_id.parse::<u64>().ok()?;
         let work = self.client.article(pub_id_u64).await.ok()?;
@@ -501,6 +515,30 @@ mod tests {
         let pm = Pubmed2Wikidata::new();
         let dois = pm.get_dois_from_cached_publication("nonexistent");
         assert!(dois.is_empty());
+    }
+
+    fn article_with_page(page: &str) -> PubmedArticle {
+        let mut article = make_article(12345, None);
+        article
+            .medline_citation
+            .as_mut()
+            .and_then(|citation| citation.article.as_mut())
+            .unwrap()
+            .pagination = vec![Pagination::MedlinePgn(page.to_string())];
+        article
+    }
+
+    #[test]
+    fn test_get_page_reads_medline_pagination() {
+        let mut pm = Pubmed2Wikidata::new();
+        pm.work_cache
+            .insert("12345".to_string(), article_with_page("123-456"));
+        assert_eq!(pm.get_page("12345"), Some("123-456".to_string()));
+        assert_eq!(pm.get_page("missing"), None);
+
+        pm.work_cache
+            .insert("12346".to_string(), article_with_page(""));
+        assert_eq!(pm.get_page("12346"), None);
     }
 
     #[tokio::test]
