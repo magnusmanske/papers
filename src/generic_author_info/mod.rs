@@ -863,6 +863,19 @@ impl GenericAuthorInfo {
             return;
         }
 
+        // Read the current revision before the write lock; a failed query
+        // aborts the edit rather than racing another editor.
+        let baserevid = {
+            let api = mw_api.read().await;
+            match crate::wikidata_interaction::latest_revision(&api, &q).await {
+                Ok(revid) => revid,
+                Err(e) => {
+                    tracing::warn!(q, error = %e, "could not read author item revision; not editing");
+                    return;
+                }
+            }
+        };
+
         // Tag-aware local equivalent of `EntityContainer::apply_diff`.
         // `EntityContainer::apply_diff` swallows errors; we log and return
         // so the caller can still report the failure.
@@ -872,6 +885,7 @@ impl GenericAuthorInfo {
                 &mut mw_api,
                 &diff,
                 Some(&q),
+                baserevid,
                 tags,
             )
             .await

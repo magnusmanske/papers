@@ -886,10 +886,22 @@ impl WikidataPapers {
                 Some(target_id.as_str())
             };
             let tags = self.edit_tags.clone();
+            // Read the current revision before taking the write lock. A
+            // failed query aborts the edit: better to write nothing than to
+            // race another editor without `baserevid`.
+            let baserevid = match target {
+                Some(id) => {
+                    let api = mw_api.read().await;
+                    crate::wikidata_interaction::latest_revision(&api, id).await?
+                }
+                None => None,
+            };
             let new_json = {
                 let mut api = mw_api.write().await;
-                crate::wikidata_interaction::apply_diff_with_tags(&mut api, &diff, target, &tags)
-                    .await?
+                crate::wikidata_interaction::apply_diff_with_tags(
+                    &mut api, &diff, target, baserevid, &tags,
+                )
+                .await?
                 // `api` (the write lock guard) drops here.
             };
             match EntityDiff::get_entity_id(&new_json) {

@@ -60,7 +60,7 @@ pub trait WikidataInteraction {
         // not expose tags on `apply_diff`.
         let new_json = {
             let mut mw_api = mw_api.write().await;
-            apply_diff_with_tags(&mut mw_api, &diff, None, tags).await?
+            apply_diff_with_tags(&mut mw_api, &diff, None, None, tags).await?
         };
         Ok(EntityDiff::get_entity_id(&new_json))
     }
@@ -74,6 +74,7 @@ pub(crate) fn build_edit_params(
     diff_json: &str,
     summary: Option<&str>,
     entity_id: Option<&str>,
+    baserevid: Option<u64>,
     tags: &[String],
     token: &str,
 ) -> HashMap<String, String> {
@@ -90,6 +91,11 @@ pub(crate) fn build_edit_params(
     match entity_id {
         Some(id) => {
             params.insert("id".to_string(), id.to_string());
+            // MediaWiki rejects the edit if the item changed since this
+            // revision, instead of silently merging into someone else's edit.
+            if let Some(revid) = baserevid {
+                params.insert("baserevid".to_string(), revid.to_string());
+            }
         }
         None => {
             params.insert("new".to_string(), "item".to_string());
@@ -99,6 +105,29 @@ pub(crate) fn build_edit_params(
         params.insert("tags".to_string(), tags.join("|"));
     }
     params
+}
+
+/// The current revision of `entity_id`, for `baserevid`.
+///
+/// Returns `None` when the API has no revision for the page (for example a
+/// missing item); callers that are about to edit an existing item should
+/// treat a query error as fatal and not write.
+pub(crate) async fn latest_revision(api: &Api, entity_id: &str) -> Result<Option<u64>> {
+    let params = HashMap::from([
+        ("action".to_string(), "query".to_string()),
+        ("prop".to_string(), "revisions".to_string()),
+        ("titles".to_string(), entity_id.to_string()),
+        ("rvprop".to_string(), "ids".to_string()),
+        ("rvlimit".to_string(), "1".to_string()),
+        ("format".to_string(), "json".to_string()),
+    ]);
+    let res = api.get_query_api_json(&params).await?;
+    let revid = res["query"]["pages"]
+        .as_object()
+        .and_then(|pages| pages.values().next())
+        .and_then(|page| page["revisions"].get(0))
+        .and_then(|revision| revision["revid"].as_u64());
+    Ok(revid)
 }
 
 /// Applies `diff` with change tags.
@@ -112,6 +141,7 @@ pub(crate) async fn apply_diff_with_tags(
     mw_api: &mut Api,
     diff: &EntityDiff,
     entity_id: Option<&str>,
+    baserevid: Option<u64>,
     tags: &[String],
 ) -> Result<serde_json::Value> {
     let json = diff.as_str().map_err(|e| {
@@ -124,6 +154,7 @@ pub(crate) async fn apply_diff_with_tags(
         &json,
         diff.edit_summary().as_deref(),
         entity_id,
+        baserevid,
         tags,
         &token,
     );
@@ -210,6 +241,7 @@ mod tests {
             "{}",
             Some("test summary"),
             None,
+            None,
             &["sourcemd".to_string(), "test".to_string()],
             "token",
         );
@@ -219,14 +251,22 @@ mod tests {
         assert_eq!(params["tags"], "sourcemd|test");
         assert_eq!(params["summary"], "test summary");
         assert!(!params.contains_key("id"));
+        assert!(!params.contains_key("baserevid"));
     }
 
     #[test]
     fn edit_params_existing_item_without_tags() {
-        let params = build_edit_params("{}", None, Some("Q42"), &[], "token");
+        let params = build_edit_params("{}", None, Some("Q42"), None, &[], "token");
         assert_eq!(params["id"], "Q42");
         assert!(!params.contains_key("new"));
         assert!(!params.contains_key("tags"));
         assert!(!params.contains_key("summary"));
+        assert!(!params.contains_key("baserevid"));
+    }
+
+    #[test]
+    fn edit_params_existing_item_carries_baserevid() {
+        let params = build_edit_params("{}", None, Some("Q42"), Some(123456), &[], "token");
+        assert_eq!(params["baserevid"], "123456");
     }
 }

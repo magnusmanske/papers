@@ -127,10 +127,7 @@ impl SourceMDbot {
 
         // Create paper object
         let mut wdp = self.new_wdp(command);
-        wdp.set_edit_summary(Some(format!(
-            "SourceMD [rust bot], [https://sourcemd.toolforge.org/?action=batch&batch={} batch #{}], command #{}",
-            self.batch_id, self.batch_id, command.serial_number
-        )));
+        wdp.set_edit_summary(Some(self.edit_summary(command).await));
         let config = self.config.read().await;
         wdp.update_author_items(&vec![author], config.mw_api())
             .await;
@@ -139,10 +136,7 @@ impl SourceMDbot {
 
     async fn process_paper(&self, command: &mut SourceMDcommand) -> Result<bool> {
         let mut wdp = self.new_wdp(command);
-        wdp.set_edit_summary(Some(format!(
-            "SourceMD [rust bot], [https://sourcemd.toolforge.org/?action=batch&batch={} batch #{}], command #{}",
-            self.batch_id, self.batch_id, command.serial_number
-        )));
+        wdp.set_edit_summary(Some(self.edit_summary(command).await));
 
         // Wikidata ID
         if crate::identifiers::is_qid(&command.identifier) {
@@ -217,6 +211,31 @@ impl SourceMDbot {
             .await
             .get_next_command(self.batch_id)
             .await
+    }
+
+    /// Summary for a write, with the batch, command, and requesting user so
+    /// every edit is traceable back to the batch that caused it.
+    async fn edit_summary(&self, command: &SourceMDcommand) -> String {
+        let user = self
+            .config
+            .read()
+            .await
+            .get_batch_info(self.batch_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|batch| batch.user)
+            .unwrap_or_default();
+        let user = if user.is_empty() {
+            String::new()
+        } else {
+            format!(", user {user}")
+        };
+        format!(
+            "SourceMD [rust bot], [https://sourcemd.toolforge.org/?action=batch&batch={b} batch #{b}], command #{c}{user}",
+            b = self.batch_id,
+            c = command.serial_number,
+        )
     }
 
     fn new_wdp(&self, _command: &SourceMDcommand) -> WikidataPapers {

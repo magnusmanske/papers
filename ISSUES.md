@@ -23,30 +23,30 @@ The rule that governs all of these:
 | P0-7 author creation from names | **Fixed**: name-only creation disabled; creation requires ORCID; organisation-like names are refused |
 | P0-8 `amend_author_item` over-edit | **Fixed**: split into `initialize_author_item` (new) and `amend_author_item` (external IDs + missing label only) |
 | P0-9 PubMed title language | **Fixed**: titles are emitted only for explicit `eng`/`en`; missing/other languages are skipped |
-| P0-10 edit tags | **Partial**: tags and `assert=user` are sent by the local `wbeditentity` path; `baserevid` is not sent, and no default tag is applied |
+| P0-10 edit tags | **Fixed**: configurable tags + `assert=user`; every existing-item edit sends `baserevid`; the summary names the batch, command, and requesting user. Creating the `sourcemd` tag on-wiki remains operational work |
 
 ---
 
 ## P0 — remaining work
 
-### P0-10 (remainder) — tag wiring and `baserevid`
+None. P0-10's code changes are complete:
 
-The edit path now supports `tags` and `assert=user`
-(`wikidata_interaction::build_edit_params` / `apply_diff_with_tags`), and
-`WikidataPapers::set_edit_tags` / `GenericAuthorInfo::get_or_create_author_item`
-pass them through. What remains:
+- `SourceMDbot::new_wdp` applies tags from `SOURCE_MD_EDIT_TAGS` (comma
+  separated), so the tag is configuration, not a hard-coded default.
+- `wikidata_interaction::latest_revision` reads `prop=revisions` before an
+  existing-item edit, and `build_edit_params` sends it as `baserevid`. A
+  failed lookup aborts the edit. New items (`new=item`) have no revision.
+- The edit summary now names the batch, the command's serial number, and the
+  batch's requesting user.
 
-1. Create/approve a `sourcemd` change tag on Wikidata before enabling it.
-   It does not currently exist, so the bot must not default to it.
-2. Allow the tag to be configured (`[bot] tags = sourcemd` or similar) and
-   apply it in `SourceMDbot::new_wdp`.
-3. Include the batch ID, command ID, and requesting user in the summary.
-4. Send `baserevid`. `wikibase::Entity` does not expose the revision, so
-   this needs either an upstream change or a separate `prop=revisions`
-   lookup at edit time.
+**Operational remainder:** a `sourcemd` change tag must be created/approved
+on Wikidata *before* it is configured. Until then, leave
+`SOURCE_MD_EDIT_TAGS` unset; an unknown tag makes MediaWiki reject the edit
+(safe, but noisy).
 
-**Tests:** payload contains the configured tag, summary, and `assert=user`
-(the first two are covered; the revision lookup is not).
+**Tests:** `edit_params_existing_item_carries_baserevid`,
+`edit_params_existing_item_without_tags`, and
+`edit_params_new_item_with_tags` cover the payload.
 
 ---
 
