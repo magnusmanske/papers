@@ -65,7 +65,7 @@ async fn command_ans(ini_file: &str) {
     stream.collect::<Vec<_>>().await;
 }
 
-async fn command_papers(ini_file: &str) {
+async fn command_papers(ini_file: &str, dry_run: bool) {
     let mw_api = Arc::new(RwLock::new(
         SourceMD::create_mw_api(ini_file).await.unwrap(),
     ));
@@ -79,16 +79,20 @@ async fn command_papers(ini_file: &str) {
             continue;
         }
         // println!("Processing {}", &line);
-        paper_from_id(&line, mw_api.clone()).await;
+        paper_from_id(&line, mw_api.clone(), dry_run).await;
     }
 }
 
-async fn paper_from_id(id: &str, mw_api: Arc<RwLock<Api>>) {
+async fn paper_from_id(id: &str, mw_api: Arc<RwLock<Api>>, dry_run: bool) {
     let cache = Arc::new(WikidataStringCache::new(mw_api.clone()));
     let mut wdp = WikidataPapers::with_default_adapters(cache.clone());
 
     if papers::identifiers::is_qid(id) {
-        save_item_changes(&mut wdp, mw_api.clone(), id).await;
+        if dry_run {
+            print_preview(wdp.preview_from_q(mw_api.clone(), id).await);
+        } else {
+            save_item_changes(&mut wdp, mw_api.clone(), id).await;
+        }
         return;
     }
 
@@ -103,6 +107,11 @@ async fn paper_from_id(id: &str, mw_api: Arc<RwLock<Api>>) {
     }
     // println!("IDs: {:?}", &ids);
     ids = wdp.update_from_paper_ids(&ids).await;
+
+    if dry_run {
+        print_preview(wdp.preview_from_ids(mw_api, &ids).await);
+        return;
+    }
 
     match wdp.create_or_update_item_from_ids(mw_api, &ids).await {
         Ok(Some(er)) => {
@@ -120,6 +129,26 @@ async fn paper_from_id(id: &str, mw_api: Arc<RwLock<Api>>) {
         }
         Ok(None) => println!("No item ID for '{}'!", id),
         Err(e) => eprintln!("Error processing '{}': {:#}", id, e),
+    }
+}
+
+fn print_preview(preview: papers::Result<papers::wikidata_papers::Preview>) {
+    match preview {
+        Ok(preview) => {
+            let out = serde_json::json!({
+                "q": preview.q,
+                "resolution": format!("{:?}", preview.resolution),
+                "claim_count": preview.claim_count,
+                "actionable": preview.is_actionable(),
+                "summary": preview.summary,
+                "diff": preview.diff,
+            });
+            match serde_json::to_string_pretty(&out) {
+                Ok(json) => println!("{json}"),
+                Err(e) => eprintln!("could not encode preview: {e}"),
+            }
+        }
+        Err(e) => eprintln!("Preview failed: {e:#}"),
     }
 }
 
@@ -141,8 +170,9 @@ async fn save_item_changes(wdp: &mut WikidataPapers, mw_api: Arc<RwLock<Api>>, q
 }
 
 fn usage(prog: &str) {
-    println!("USAGE: {} [--config <file>] <subcommand>", prog);
+    println!("USAGE: {} [--config <file>] [--dry-run] <subcommand>", prog);
     println!("Subcommands: papers, authors, bot, ans");
+    println!("  --dry-run        For `papers`: print the proposed diff, do not write");
     println!(
         "  --config <file>  Configuration file (default: {})",
         INI_FILE
@@ -252,13 +282,15 @@ async fn main() {
         .unwrap_or_else(|| "papers".to_string());
     let mut pargs = Arguments::from_env();
 
+    let dry_run = pargs.contains("--dry-run");
+
     let config: String = pargs
         .opt_value_from_str("--config")
         .unwrap_or(None)
         .unwrap_or_else(|| INI_FILE.to_string());
 
     match pargs.subcommand().unwrap_or_default().as_deref() {
-        Some("papers") => command_papers(&config).await,
+        Some("papers") => command_papers(&config, dry_run).await,
         Some("authors") => command_authors(&config).await,
         Some("bot") => command_bot(&config).await,
         Some("ans") => command_ans(&config).await,

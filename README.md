@@ -31,6 +31,12 @@ Processes `STDIN` as publication IDs (eg DOIs), one per line. It will update or 
 echo '10.2147/JMDH.S446508' | cargo run --release -- papers
 ```
 
+Add `--dry-run` to print the proposed `wbeditentity` diff as JSON instead of
+writing:
+```
+echo '10.2147/JMDH.S446508' | cargo run --release -- --dry-run papers
+```
+
 ### `ans` (author name string, P2093)
 
 Processes `STDIN` as author QIDs, one per line. Gets all P50 and P2093 co-authors for each author.

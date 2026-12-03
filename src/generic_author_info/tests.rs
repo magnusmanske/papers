@@ -997,6 +997,55 @@ async fn get_or_create_author_item_refuses_organization_name() {
     );
 }
 
+#[tokio::test]
+async fn find_existing_author_item_reads_but_does_not_create() {
+    use std::sync::Arc;
+
+    use crate::test_helpers::{add_search_mock, start_mediawiki_mock_server};
+
+    const SEARCH_FOUND: &str = include_str!("../../test_data/search_found_q46664291.json");
+    const SEARCH_EMPTY: &str = include_str!("../../test_data/search_empty.json");
+
+    let server = start_mediawiki_mock_server().await;
+    add_search_mock(
+        &server,
+        "haswbstatement:P496=0000-0001-2345-6789",
+        SEARCH_FOUND,
+    )
+    .await;
+    let mw_api = Arc::new(tokio::sync::RwLock::new(
+        wikibase::mediawiki::api::Api::new(&server.uri())
+            .await
+            .unwrap(),
+    ));
+    let cache = Arc::new(crate::wikidata_string_cache::WikidataStringCache::new(
+        mw_api.clone(),
+    ));
+
+    let mut author = GenericAuthorInfo::new();
+    author
+        .prop2id_mut()
+        .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+    assert_eq!(
+        author.find_existing_author_item(&cache).await.as_deref(),
+        Some("Q46664291")
+    );
+
+    // A missing identifier must not change the author or create anything.
+    add_search_mock(
+        &server,
+        "haswbstatement:P496=0000-0000-0000-0000",
+        SEARCH_EMPTY,
+    )
+    .await;
+    let mut missing = GenericAuthorInfo::new();
+    missing
+        .prop2id_mut()
+        .insert("P496".to_string(), "0000-0000-0000-0000".to_string());
+    assert_eq!(missing.find_existing_author_item(&cache).await, None);
+    assert!(missing.wikidata_item().is_none());
+}
+
 // TODO:
 // fn new_from_statement
 // fn update_author_item(

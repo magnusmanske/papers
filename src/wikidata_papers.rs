@@ -64,6 +64,31 @@ fn sparql_string_literal(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// A side-effect-free preview of the change for one command.
+#[derive(Debug, Clone)]
+pub struct Preview {
+    /// How the identifiers resolved.
+    pub resolution: ItemResolution,
+    /// The existing item ID, or empty for a new item.
+    pub q: String,
+    /// The `wbeditentity` diff (`EntityDiff::actions()`), or an empty object
+    /// when the preview is blocked or there is nothing to change.
+    pub diff: serde_json::Value,
+    /// The edit summary that would be used.
+    pub summary: Option<String>,
+    /// The number of claims in the proposed item.
+    pub claim_count: usize,
+}
+
+impl Preview {
+    /// True if the preview contains an actionable change.
+    pub fn is_actionable(&self) -> bool {
+        self.diff
+            .as_object()
+            .is_some_and(|object| !object.is_empty())
+    }
+}
+
 pub struct EditResult {
     q: String,
     edited: bool,
@@ -515,20 +540,37 @@ impl WikidataPapers {
         })
         .await?;
 
-        let edit_tags = self.edit_tags.clone();
-        let mut futures = vec![];
-        for author in &authors {
-            let future = author.get_or_create_author_item(
-                mw_api.clone(),
-                self.cache.clone(),
-                false,
-                &edit_tags,
-            );
-            futures.push(future);
-        }
-        let new_authors = futures::future::join_all(futures).await;
+        let new_authors = if self.testing {
+            // A preview must not create author items. Resolve only authors
+            // that already exist; the rest stay P2093 in the diff.
+            let mut resolved = Vec::with_capacity(authors.len());
+            for mut author in authors {
+                if author.wikidata_item().is_none() {
+                    if let Some(q) = author.find_existing_author_item(&self.cache).await {
+                        author.set_wikidata_item(Some(q));
+                    }
+                }
+                resolved.push(author);
+            }
+            resolved
+        } else {
+            let edit_tags = self.edit_tags.clone();
+            let mut futures = vec![];
+            for author in &authors {
+                let future = author.get_or_create_author_item(
+                    mw_api.clone(),
+                    self.cache.clone(),
+                    false,
+                    &edit_tags,
+                );
+                futures.push(future);
+            }
+            futures::future::join_all(futures).await
+        };
 
-        self.update_author_items(&new_authors, mw_api.clone()).await;
+        if !self.testing {
+            self.update_author_items(&new_authors, mw_api.clone()).await;
+        }
         self.create_or_update_author_statements(item, &new_authors);
         Ok(())
     }
@@ -659,7 +701,27 @@ impl WikidataPapers {
         ids: &Vec<GenericWorkIdentifier>,
         items: &[String],
     ) -> Result<Option<EditResult>> {
-        let mut item: wikibase::Entity;
+        let Some((original_item, item)) = self
+            .prepare_item_from_items(mw_api.clone(), ids, items)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.apply_diff_for_item(original_item, item, mw_api).await
+    }
+
+    /// Builds the proposed item from adapters, without writing it.
+    ///
+    /// Returns `None` when the proposed item still has too few claims to
+    /// be safe to write. Author items are not created while `testing` is
+    /// set; preview callers rely on that to stay side-effect free.
+    async fn prepare_item_from_items(
+        &mut self,
+        mw_api: Arc<RwLock<Api>>,
+        ids: &Vec<GenericWorkIdentifier>,
+        items: &[String],
+    ) -> Result<Option<(Entity, Entity)>> {
+        let mut item: Entity;
         let mut original_item = Entity::new_empty_item();
         match items.first() {
             Some(q) => {
@@ -682,7 +744,7 @@ impl WikidataPapers {
         self.update_item_with_ids(&mut item, ids);
 
         let mut adapter2work_id = HashMap::new();
-        self.update_item_from_adapters(&mut item, &mut adapter2work_id, mw_api.clone())
+        self.update_item_from_adapters(&mut item, &mut adapter2work_id, mw_api)
             .await?;
 
         // Paranoia
@@ -695,7 +757,91 @@ impl WikidataPapers {
             return Ok(None);
         }
 
-        self.apply_diff_for_item(original_item, item, mw_api).await
+        Ok(Some((original_item, item)))
+    }
+
+    fn diff_for_items(&self, original_item: &Entity, item: &Entity) -> EntityDiff {
+        let mut params = EntityDiffParams::none();
+        params.labels.add = EntityDiffParamState::All;
+        params.aliases.add = EntityDiffParamState::All;
+        params.claims.add = EntityDiffParamState::All;
+        params.claims.remove = EntityDiffParamState::some(&vec!["P2093"]);
+        params.references.list = vec![(
+            EntityDiffParamState::All,
+            EntityDiffParamState::except(&vec!["P813"]),
+        )];
+        let mut diff = EntityDiff::new(original_item, item, &params);
+        diff.set_edit_summary(self.edit_summary.to_owned());
+        diff
+    }
+
+    /// Returns a structured preview for a list of identifiers.
+    ///
+    /// This performs source lookups and builds the diff, but does not write
+    /// an item or create author items. Inspect `resolution` for
+    /// ambiguity/conflict/redirect outcomes.
+    pub async fn preview_from_ids(
+        &mut self,
+        mw_api: Arc<RwLock<Api>>,
+        ids: &[GenericWorkIdentifier],
+    ) -> Result<Preview> {
+        let resolution = self.resolve_items_for_ids(ids).await;
+        let items: Vec<String> = match &resolution {
+            ItemResolution::None => vec![],
+            ItemResolution::One(q) => vec![q.clone()],
+            _ => {
+                return Ok(Preview {
+                    resolution,
+                    q: String::new(),
+                    diff: serde_json::json!({}),
+                    summary: self.edit_summary.clone(),
+                    claim_count: 0,
+                });
+            }
+        };
+        self.preview_from_items(mw_api, &ids.to_vec(), &items, resolution)
+            .await
+    }
+
+    /// Returns a structured preview for an existing item.
+    pub async fn preview_from_q(&mut self, mw_api: Arc<RwLock<Api>>, q: &str) -> Result<Preview> {
+        self.preview_from_items(
+            mw_api,
+            &vec![],
+            &[q.to_string()],
+            ItemResolution::One(q.to_string()),
+        )
+        .await
+    }
+
+    async fn preview_from_items(
+        &mut self,
+        mw_api: Arc<RwLock<Api>>,
+        ids: &Vec<GenericWorkIdentifier>,
+        items: &[String],
+        resolution: ItemResolution,
+    ) -> Result<Preview> {
+        let was_testing = self.testing;
+        self.testing = true;
+        let prepared = self.prepare_item_from_items(mw_api, ids, items).await;
+        self.testing = was_testing;
+        let Some((original_item, item)) = prepared? else {
+            return Ok(Preview {
+                resolution,
+                q: items.first().cloned().unwrap_or_default(),
+                diff: serde_json::json!({}),
+                summary: self.edit_summary.clone(),
+                claim_count: 0,
+            });
+        };
+        let diff = self.diff_for_items(&original_item, &item);
+        Ok(Preview {
+            resolution,
+            q: original_item.id().to_string(),
+            diff: diff.actions().clone(),
+            summary: self.edit_summary.clone(),
+            claim_count: item.claims().len(),
+        })
     }
 
     /// Applies the diff between `original_item` and `item` to Wikidata.
@@ -713,17 +859,7 @@ impl WikidataPapers {
         item: Entity,
         mw_api: Arc<RwLock<Api>>,
     ) -> Result<Option<EditResult>> {
-        let mut params = EntityDiffParams::none();
-        params.labels.add = EntityDiffParamState::All;
-        params.aliases.add = EntityDiffParamState::All;
-        params.claims.add = EntityDiffParamState::All;
-        params.claims.remove = EntityDiffParamState::some(&vec!["P2093"]);
-        params.references.list = vec![(
-            EntityDiffParamState::All,
-            EntityDiffParamState::except(&vec!["P813"]),
-        )];
-        let mut diff = EntityDiff::new(&original_item, &item, &params);
-        diff.set_edit_summary(self.edit_summary.to_owned());
+        let diff = self.diff_for_items(&original_item, &item);
 
         if diff.is_empty() {
             return Ok(match original_item.id().as_str() {
@@ -1717,6 +1853,45 @@ mod tests {
         async fn update_statements_for_publication_id(&self, _: &str, _: &mut Entity) {}
     }
 
+    struct FakeAuthorAdapter {
+        author_cache: HashMap<String, String>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl ScientificPublicationAdapter for FakeAuthorAdapter {
+        fn name(&self) -> &str {
+            "FakeAuthorAdapter"
+        }
+        fn author_cache(&self) -> &HashMap<String, String> {
+            &self.author_cache
+        }
+        fn author_cache_mut(&mut self) -> &mut HashMap<String, String> {
+            &mut self.author_cache
+        }
+        fn publication_property(&self) -> Option<crate::identifiers::IdProp> {
+            Some(crate::identifiers::IdProp::DOI)
+        }
+        async fn publication_id_from_item(&mut self, item: &Entity) -> Option<String> {
+            item.claims().iter().find_map(|statement| {
+                if statement.property() != "P356" {
+                    return None;
+                }
+                match statement.main_snak().data_value().as_ref()?.value() {
+                    Value::StringValue(doi) => Some(doi.to_string()),
+                    _ => None,
+                }
+            })
+        }
+        async fn update_statements_for_publication_id(&self, _: &str, _: &mut Entity) {}
+        async fn get_author_list(&mut self, _: &str) -> Vec<GenericAuthorInfo> {
+            let mut author = GenericAuthorInfo::new_from_name_num("John Smith", 1);
+            author
+                .prop2id_mut()
+                .insert("P496".to_string(), "0000-0001-2345-6789".to_string());
+            vec![author]
+        }
+    }
+
     fn doi_item(doi: &str) -> Entity {
         let mut item = Entity::new_empty_item();
         item.add_claim(Statement::new_normal(
@@ -1789,6 +1964,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_mode_does_not_create_author_items() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (mut wdp, server) = make_wdp_with_server().await;
+        Mock::given(method("POST"))
+            .and(query_param("action", "wbeditentity"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        crate::test_helpers::add_search_mock(
+            &server,
+            "haswbstatement:P496=0000-0001-2345-6789",
+            SEARCH_EMPTY,
+        )
+        .await;
+        wdp.add_adapter(Box::new(FakeAuthorAdapter {
+            author_cache: HashMap::new(),
+        }));
+        wdp.set_testing(true);
+        let mut item = doi_item("10.9999/a");
+        let api = dummy_api(&server).await;
+        wdp.update_item_from_adapters(&mut item, &mut HashMap::new(), api)
+            .await
+            .unwrap();
+
+        assert!(
+            item.claims().iter().any(|s| s.property() == "P2093"),
+            "unresolved author should be previewed as P2093"
+        );
+        assert!(
+            !item.has_claims_with_property("P50"),
+            "preview must not invent a P50 for an author item that does not exist"
+        );
+    }
+
+    #[tokio::test]
     async fn journal_not_added_when_issn_is_ambiguous() {
         let (mut wdp, server) = make_wdp_with_server().await;
         crate::test_helpers::add_search_mock(
@@ -1811,6 +2024,45 @@ mod tests {
             "ambiguous ISSN must not produce P1433: {:?}",
             item.claims()
         );
+    }
+
+    #[tokio::test]
+    async fn preview_blocked_on_ambiguous_identifiers() {
+        let (mut wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(
+            &server,
+            "haswbstatement:P356=10.9999/a",
+            SEARCH_MULTI,
+        )
+        .await;
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::DOI,
+            "10.9999/a",
+        )];
+        let preview = wdp
+            .preview_from_ids(dummy_api(&server).await, &ids)
+            .await
+            .unwrap();
+        assert!(matches!(preview.resolution, ItemResolution::Ambiguous(_)));
+        assert!(!preview.is_actionable());
+    }
+
+    #[tokio::test]
+    async fn preview_new_item_with_too_few_claims_is_not_actionable() {
+        let (mut wdp, server) = make_wdp_with_server().await;
+        crate::test_helpers::add_search_mock(&server, "haswbstatement:P698=123", SEARCH_EMPTY)
+            .await;
+        let ids = vec![GenericWorkIdentifier::new_prop(
+            crate::identifiers::IdProp::PMID,
+            "123",
+        )];
+        let preview = wdp
+            .preview_from_ids(dummy_api(&server).await, &ids)
+            .await
+            .unwrap();
+        assert_eq!(preview.resolution, ItemResolution::None);
+        assert!(!preview.is_actionable());
+        assert_eq!(preview.q, "");
     }
 
     #[tokio::test]

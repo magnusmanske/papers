@@ -306,6 +306,42 @@ impl GenericAuthorInfo {
         }
     }
 
+    /// Finds an existing author item, without creating one.
+    ///
+    /// Used by preview/dry-run paths. A multiple match or a lookup error is
+    /// treated as "unknown" (no item), never as a reason to create.
+    pub async fn find_existing_author_item(
+        &self,
+        cache: &Arc<WikidataStringCache>,
+    ) -> Option<String> {
+        if let Some(q) = &self.wikidata_item {
+            return Some(q.clone());
+        }
+        for (prop, id) in &self.prop2id {
+            match cache.lookup(prop, id).await {
+                crate::wikidata_string_cache::Lookup::Unique(q) => return Some(q),
+                crate::wikidata_string_cache::Lookup::NotFound => {}
+                crate::wikidata_string_cache::Lookup::Multiple(items) => {
+                    tracing::warn!(
+                        property = %prop,
+                        id = %id,
+                        candidates = ?items,
+                        "author identifier is ambiguous; preview will not resolve it"
+                    );
+                }
+                crate::wikidata_string_cache::Lookup::Error(e) => {
+                    tracing::warn!(
+                        property = %prop,
+                        id = %id,
+                        error = %e,
+                        "author identifier lookup failed in preview"
+                    );
+                }
+            }
+        }
+        None
+    }
+
     pub async fn get_or_create_author_item(
         &self,
         mw_api: Arc<RwLock<Api>>,

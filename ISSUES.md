@@ -62,8 +62,10 @@ pass them through. What remains:
   This is a feature gap, not a safety bug.
 - **PubMed page (`P304`) is not extracted.** Crossref sets it; PubMed
   does not.
-- **No structured dry-run.** `WikidataPapers::set_testing(true)` prints a
-  diff; the web layer needs a serialisable proposal, not stdout.
+- **Structured dry-run: fixed.** `WikidataPapers::preview_from_ids` /
+  `preview_from_q` return a `Preview` with the resolution, proposed diff and
+  claim count without writing or creating author items. The `papers` CLI
+  exposes it as `--dry-run`.
 - **No per-action property whitelist.** The adapters add whatever they
   know. A web action needs an allowlist (e.g. no `P921`, no `P1433`
   creation, no `P734`).
