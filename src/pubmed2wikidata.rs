@@ -50,13 +50,30 @@ impl Pubmed2Wikidata {
     }
 
     fn get_author_name_string(&self, author: &Author) -> Option<String> {
-        let last_name = author.last_name.as_deref()?;
-        let first_part = author.fore_name.as_deref().or(author.initials.as_deref());
-        let full_name = match first_part {
-            Some(first) => format!("{first} {last_name}"),
-            None => last_name.to_string(),
-        };
-        Some(sanitize_author_name(&full_name))
+        if let Some(last_name) = author
+            .last_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            let first_part = author.fore_name.as_deref().or(author.initials.as_deref());
+            let full_name = match first_part {
+                Some(first) => format!("{first} {last_name}"),
+                None => last_name.to_string(),
+            };
+            let full_name = sanitize_author_name(&full_name);
+            if !full_name.is_empty() {
+                return Some(full_name);
+            }
+        }
+
+        // PubMed stores consortia and group authors in `collective_name`
+        // instead of `last_name`. Keep the group name as the P2093 string;
+        // never fall through to an empty author name.
+        author
+            .collective_name
+            .as_deref()
+            .map(sanitize_author_name)
+            .filter(|name| !name.is_empty())
     }
 
     async fn publication_id_from_pubmed(&mut self, publication_id: &str) -> Option<String> {
@@ -488,6 +505,90 @@ mod tests {
                 publication_status: None,
             }),
         }
+    }
+
+    fn make_author(
+        last_name: Option<&str>,
+        fore_name: Option<&str>,
+        collective_name: Option<&str>,
+    ) -> Author {
+        Author {
+            last_name: last_name.map(str::to_string),
+            fore_name: fore_name.map(str::to_string),
+            initials: None,
+            suffix: None,
+            collective_name: collective_name.map(str::to_string),
+            affiliation_info: None,
+            identifiers: vec![],
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn individual_author_name_is_built_from_last_and_fore_name() {
+        let author = make_author(Some("Manske"), Some("Magnus"), None);
+        assert_eq!(
+            Pubmed2Wikidata::new().get_author_name_string(&author),
+            Some("Magnus Manske".to_string())
+        );
+    }
+
+    #[test]
+    fn collective_name_is_used_when_last_name_is_absent() {
+        let author = make_author(
+            None,
+            None,
+            Some("Alzheimer's Disease Neuroimaging Initiative"),
+        );
+        assert_eq!(
+            Pubmed2Wikidata::new().get_author_name_string(&author),
+            Some("Alzheimer's Disease Neuroimaging Initiative".to_string())
+        );
+    }
+
+    #[test]
+    fn last_name_wins_over_collective_name() {
+        let author = make_author(Some("Manske"), Some("Magnus"), Some("Some Consortium"));
+        assert_eq!(
+            Pubmed2Wikidata::new().get_author_name_string(&author),
+            Some("Magnus Manske".to_string())
+        );
+    }
+
+    #[test]
+    fn author_without_any_name_returns_none() {
+        let author = make_author(None, None, None);
+        assert_eq!(Pubmed2Wikidata::new().get_author_name_string(&author), None);
+    }
+
+    #[tokio::test]
+    async fn get_author_list_keeps_collective_names() {
+        let mut article = make_article(26733866, None);
+        article
+            .medline_citation
+            .as_mut()
+            .and_then(|citation| citation.article.as_mut())
+            .unwrap()
+            .author_list = Some(AuthorList {
+            complete: true,
+            authors: vec![
+                make_author(Some("Bellec"), Some("Pierre"), None),
+                make_author(
+                    None,
+                    None,
+                    Some("Alzheimer's Disease Neuroimaging Initiative"),
+                ),
+            ],
+        });
+        let mut pm = Pubmed2Wikidata::new();
+        pm.work_cache.insert("26733866".to_string(), article);
+
+        let authors = pm.get_author_list("26733866").await;
+        assert_eq!(authors.len(), 2);
+        assert_eq!(
+            authors[1].name(),
+            Some("Alzheimer's Disease Neuroimaging Initiative")
+        );
     }
 
     #[test]

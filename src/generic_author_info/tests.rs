@@ -166,6 +166,38 @@ fn create_author_statement_in_paper_item() {
 }
 
 #[test]
+fn empty_name_never_becomes_p2093() {
+    let mut ga = GenericAuthorInfo::new();
+    ga.list_number = Some("15".to_string());
+    assert!(ga.generate_author_statement().is_none());
+
+    ga.name = Some("   ".to_string());
+    assert!(ga.generate_author_statement().is_none());
+}
+
+#[test]
+fn collective_author_with_list_number_becomes_named_p2093() {
+    let mut ga = GenericAuthorInfo::new();
+    ga.name = Some("Alzheimer's Disease Neuroimaging Initiative".to_string());
+    ga.list_number = Some("15".to_string());
+
+    let statement = ga.generate_author_statement().expect("statement");
+    assert_eq!(statement.main_snak().property(), "P2093");
+    assert_eq!(statement.qualifiers(), &[Snak::new_string("P1545", "15")]);
+    match statement
+        .main_snak()
+        .data_value()
+        .as_ref()
+        .map(|value| value.value())
+    {
+        Some(Value::StringValue(name)) => {
+            assert_eq!(name, "Alzheimer's Disease Neuroimaging Initiative");
+        }
+        _ => panic!("expected a P2093 string value"),
+    }
+}
+
+#[test]
 fn initialize_author_item_sets_creation_fields() {
     let mut ga = GenericAuthorInfo::new();
     ga.name = Some("Magnus Manske".to_string());

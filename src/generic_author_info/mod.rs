@@ -184,8 +184,10 @@ impl GenericAuthorInfo {
                 Statement::new_normal(Snak::new_item("P50", q), qualifiers, vec![])
             }
             None => {
-                if name.is_empty() && qualifiers.is_empty() {
-                    return None; // No addition
+                // A list number without a name would write an empty P2093,
+                // which is worse than omitting the author.
+                if name.trim().is_empty() {
+                    return None;
                 }
                 Statement::new_normal(Snak::new_string("P2093", &name), qualifiers, vec![])
             }
