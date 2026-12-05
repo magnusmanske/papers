@@ -32,6 +32,12 @@ lazy_static! {
 /// to finish naturally.
 pub(crate) const MAX_ID_DISCOVERY_PASSES: usize = 8;
 
+/// Above this many `P50`/`P2093` statements, name-only `P2093`→`P50`
+/// matching is disabled. Large collaborations have too many same-surname
+/// authors for name matching to be safe; only an external-ID-backed
+/// candidate may replace the name string.
+pub(crate) const MAX_AUTHORS_FOR_NAME_ONLY_MATCH: usize = 50;
+
 /// What the identifiers of one command resolve to on Wikidata.
 ///
 /// Callers must not treat `Ambiguous`, `Conflict`, or `Unavailable` as
@@ -318,6 +324,18 @@ impl WikidataPapers {
     fn update_author_statements(&self, authors: &[GenericAuthorInfo], item: &mut Entity) {
         let p50 = Self::get_p50s_from_item(item);
         let mut used_candidates: HashSet<usize> = HashSet::new();
+        let author_statement_count = item
+            .claims()
+            .iter()
+            .filter(|statement| matches!(statement.property(), "P50" | "P2093"))
+            .count();
+        let name_only_matching_allowed = author_statement_count <= MAX_AUTHORS_FOR_NAME_ONLY_MATCH;
+        if !name_only_matching_allowed {
+            tracing::info!(
+                author_statement_count,
+                "large author list; only external-ID-backed matches will replace P2093"
+            );
+        }
 
         // If a name occurs more than once on the paper, a name-only match
         // cannot tell the people apart. Require the same P1545 list
@@ -354,6 +372,13 @@ impl WikidataPapers {
                 Some(q) => q,
                 None => continue,
             };
+
+            // On very large collaborations, name-only matching has a high
+            // false-positive rate. Only convert when the adapter supplies an
+            // external ID for the candidate.
+            if !name_only_matching_allowed && authors[candidate].prop2id().is_empty() {
+                continue;
+            }
 
             let duplicate_name = author
                 .name()
@@ -1332,6 +1357,64 @@ mod tests {
                 .filter(|s| s.property() == "P2093")
                 .count(),
             1
+        );
+    }
+
+    fn large_author_item(target: &str) -> Entity {
+        let mut item = Entity::new_empty_item();
+        item.add_claim(make_p2093(target, "1"));
+        for i in 0..MAX_AUTHORS_FOR_NAME_ONLY_MATCH {
+            item.add_claim(make_p2093(
+                &format!("Other Author {i}"),
+                &(i + 2).to_string(),
+            ));
+        }
+        item
+    }
+
+    #[tokio::test]
+    async fn large_author_list_refuses_name_only_match() {
+        let wdp = make_wdp().await;
+        let mut item = large_author_item("Giorgio Alimonti");
+
+        let mut adapter_author = GenericAuthorInfo::new();
+        adapter_author.set_name(Some("Giorgio Alimonti".to_string()));
+        adapter_author.set_wikidata_item(Some("Q64863661".to_string()));
+        adapter_author.set_list_number(Some("1".to_string()));
+
+        wdp.update_author_statements(&[adapter_author], &mut item);
+
+        assert!(
+            !item.has_claims_with_property("P50"),
+            "large author lists must not use name-only P2093->P50 matches"
+        );
+        assert_eq!(
+            item.claims()
+                .iter()
+                .filter(|s| s.property() == "P2093")
+                .count(),
+            MAX_AUTHORS_FOR_NAME_ONLY_MATCH + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn large_author_list_allows_external_id_match() {
+        let wdp = make_wdp().await;
+        let mut item = large_author_item("Giorgio Alimonti");
+
+        let mut adapter_author = GenericAuthorInfo::new();
+        adapter_author.set_name(Some("Giorgio Alimonti".to_string()));
+        adapter_author.set_wikidata_item(Some("Q64863661".to_string()));
+        adapter_author.set_list_number(Some("1".to_string()));
+        adapter_author
+            .prop2id_mut()
+            .insert("P496".to_string(), "0000-0002-1825-0097".to_string());
+
+        wdp.update_author_statements(&[adapter_author], &mut item);
+
+        assert!(
+            item.has_claims_with_property("P50"),
+            "an external ID must still allow the replacement on a large paper"
         );
     }
 

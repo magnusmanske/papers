@@ -19,7 +19,7 @@ The rule that governs all of these:
 | P0-3 first-item wins | **Fixed**: `ItemResolution` refuses ambiguity/conflict/unavailable |
 | P0-4 DOI validation | **Fixed**: syntax + canonicalisation, all-ranks lookup before creation, DOI-proxy redirect refusal |
 | P0-5 empty/zero metadata | **Fixed**: `should_add_string` rejects empty/`0`/`n/a`/punctuation-only |
-| P0-6 same-name authors | **Fixed**: duplicate names require matching `P1545`; differing list numbers never match without external-ID evidence; ANS path refuses ambiguous names |
+| P0-6 same-name authors | **Fixed**: duplicate names require matching `P1545`; differing list numbers never match without external-ID evidence; ANS path refuses ambiguous names; large author lists only allow external-ID-backed replacements |
 | P0-7 author creation from names | **Fixed**: name-only creation disabled; creation requires ORCID; organisation-like names are refused. PubMed collective names are used for `P2093`, and authors with no usable name are skipped |
 | P0-8 `amend_author_item` over-edit | **Fixed**: split into `initialize_author_item` (new) and `amend_author_item` (external IDs + missing label only) |
 | P0-9 PubMed title language | **Fixed**: titles are emitted only for explicit `eng`/`en`; missing/other languages are skipped |
