@@ -6,7 +6,7 @@ use tokio::sync::OnceCell;
 use self::identifiers::{GenericWorkIdentifier, IdProp};
 use crate::{
     adapter_helpers::{
-        get_external_identifier_from_item, strip_html_tags, titles_are_equal, wb_time_from_partial,
+        get_external_identifier_from_item, normalize_title, titles_are_equal, wb_time_from_partial,
         PUBLICATION_DATE,
     },
     generic_author_info::GenericAuthorInfo,
@@ -404,7 +404,7 @@ pub trait ScientificPublicationAdapter {
         let mut by_lang: HashMap<String, Vec<String>> = HashMap::new();
         titles.iter().for_each(|t| {
             let lv = by_lang.entry(t.language().to_string()).or_default();
-            lv.push(strip_html_tags(t.value()))
+            lv.push(normalize_title(t.value()))
         });
         for (language, titles) in by_lang.iter() {
             let mut titles = titles.clone();

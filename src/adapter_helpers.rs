@@ -21,6 +21,25 @@ use crate::identifiers::IdProp;
 lazy_static::lazy_static! {
     static ref RE_HTML: Regex =
         Regex::new(r"<[^>]+>").expect("RE_HTML");
+
+    static ref RE_SUP_TAG: Regex = Regex::new(r"(?is)<sup>(.*?)</sup>").expect("RE_SUP_TAG");
+    static ref RE_SUB_TAG: Regex = Regex::new(r"(?is)<sub>(.*?)</sub>").expect("RE_SUB_TAG");
+    static ref RE_DISPLAY_MATH: Regex =
+        Regex::new(r"(?s)\$\$(.+?)\$\$").expect("RE_DISPLAY_MATH");
+    static ref RE_INLINE_MATH: Regex =
+        Regex::new(r"\$([^$]*[\\^_{}][^$]*)\$").expect("RE_INLINE_MATH");
+    static ref RE_MATHBB: Regex =
+        Regex::new(r"\\mathbb\s*\{([^{}]*)\}").expect("RE_MATHBB");
+    static ref RE_MATH_WRAPPER: Regex =
+        Regex::new(r"\\(?:mathrm|mathbf|mathit|text|operatorname|mathcal)\s*\{([^{}]*)\}")
+            .expect("RE_MATH_WRAPPER");
+    static ref RE_SQRT: Regex = Regex::new(r"\\sqrt\s*\{([^{}]*)\}").expect("RE_SQRT");
+    static ref RE_FRAC: Regex =
+        Regex::new(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}").expect("RE_FRAC");
+    static ref RE_COMMAND: Regex = Regex::new(r"\\([a-zA-Z]+)").expect("RE_COMMAND");
+    static ref RE_SUP: Regex = Regex::new(r"\^\{([^{}]*)\}|\^(\S)").expect("RE_SUP");
+    static ref RE_SUB: Regex = Regex::new(r"_\{([^{}]*)\}|_(\S)").expect("RE_SUB");
+    static ref RE_SPACING: Regex = Regex::new(r"\\[,;! ]|\\\\").expect("RE_SPACING");
 }
 
 /// Strips HTML/XML tags from a string and collapses internal whitespace
@@ -32,6 +51,353 @@ lazy_static::lazy_static! {
 pub fn strip_html_tags(s: &str) -> String {
     let result = RE_HTML.replace_all(s, "");
     result.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Converts common LaTeX/MathML-ish markup in a title to Unicode and
+/// collapses whitespace. This is deliberately conservative: it handles the
+/// constructs seen in Crossref titles (`\mathbb`, Greek letters, super- and
+/// subscripts) and removes a duplicated plain-text fallback, but leaves
+/// unknown markup alone rather than guessing.
+pub fn normalize_title(s: &str) -> String {
+    let s = convert_sup_sub_tags(s);
+    let s = convert_math_spans(&s);
+    strip_html_tags(&s)
+}
+
+fn convert_sup_sub_tags(s: &str) -> String {
+    let s = RE_SUP_TAG.replace_all(s, |caps: &regex::Captures| {
+        let content = caps.get(1).map_or("", |m| m.as_str());
+        superscript(content).unwrap_or_else(|| format!("^{content}"))
+    });
+    let s = RE_SUB_TAG.replace_all(&s, |caps: &regex::Captures| {
+        let content = caps.get(1).map_or("", |m| m.as_str());
+        subscript(content).unwrap_or_else(|| format!("_{content}"))
+    });
+    s.into_owned()
+}
+
+fn convert_math_spans(s: &str) -> String {
+    let s = replace_math_spans(s, &RE_DISPLAY_MATH);
+    replace_math_spans(&s, &RE_INLINE_MATH)
+}
+
+fn replace_math_spans(s: &str, re: &Regex) -> String {
+    if !re.is_match(s) {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut last = 0;
+    for caps in re.captures_iter(s) {
+        let Some(whole) = caps.get(0) else {
+            continue;
+        };
+        let math = caps.get(1).map_or("", |m| m.as_str());
+        out.push_str(&s[last..whole.start()]);
+        let converted = convert_math_expression(math);
+        out.push_str(&converted);
+        let rest = &s[whole.end()..];
+        last = whole.end() + redundant_fallback_len(rest, math, &converted);
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+/// Converts a single math expression to Unicode. Unknown commands are
+/// dropped, and their braced arguments remain as plain text.
+fn convert_math_expression(math: &str) -> String {
+    let mut s = RE_MATHBB
+        .replace_all(math, |caps: &regex::Captures| {
+            caps.get(1).map_or_else(String::new, |m| {
+                m.as_str().chars().map(double_struck).collect()
+            })
+        })
+        .into_owned();
+    s = RE_MATH_WRAPPER.replace_all(&s, "$1").into_owned();
+    s = RE_SQRT.replace_all(&s, "√($1)").into_owned();
+    s = RE_FRAC.replace_all(&s, "$1/$2").into_owned();
+    s = RE_SPACING.replace_all(&s, " ").into_owned();
+    s = RE_COMMAND
+        .replace_all(&s, |caps: &regex::Captures| {
+            caps.get(1)
+                .and_then(|m| latex_command_to_unicode(m.as_str()))
+                .unwrap_or("")
+                .to_string()
+        })
+        .into_owned();
+    s = RE_SUP
+        .replace_all(&s, |caps: &regex::Captures| {
+            let content = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map_or("", |m| m.as_str());
+            superscript(content).unwrap_or_else(|| format!("^{content}"))
+        })
+        .into_owned();
+    s = RE_SUB
+        .replace_all(&s, |caps: &regex::Captures| {
+            let content = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map_or("", |m| m.as_str());
+            subscript(content).unwrap_or_else(|| format!("_{content}"))
+        })
+        .into_owned();
+    s = s.replace(['{', '}'], "");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Length of a redundant plain-text math fallback after a converted span.
+///
+/// Crossref sometimes emits `$${\mathbb {P}}^6$$ P 6`; the `P 6` repeats the
+/// rendered math without formatting. Remove it only when the following token
+/// sequence exactly matches the converted math and ends on a word boundary.
+fn redundant_fallback_len(rest: &str, raw_math: &str, converted_math: &str) -> usize {
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return 0;
+    }
+    let target: Vec<char> = flatten_for_compare(raw_math, converted_math)
+        .chars()
+        .collect();
+    if target.is_empty() {
+        return 0;
+    }
+
+    let mut matched = 0;
+    let mut matched_end = 0;
+    for (idx, c) in rest.char_indices() {
+        if c.is_whitespace() || !c.is_ascii_alphanumeric() {
+            continue;
+        }
+        if matched >= target.len() || c.to_ascii_lowercase() != target[matched] {
+            break;
+        }
+        matched += 1;
+        matched_end = idx + c.len_utf8();
+    }
+
+    if matched != target.len() {
+        return 0;
+    }
+    if rest[matched_end..]
+        .chars()
+        .next()
+        .is_some_and(char::is_alphanumeric)
+    {
+        return 0;
+    }
+    matched_end
+}
+
+fn flatten_for_compare(raw_math: &str, converted_math: &str) -> String {
+    let without_commands = RE_COMMAND.replace_all(raw_math, "");
+    let raw: String = without_commands
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !raw.is_empty() {
+        return raw;
+    }
+    deunicode::deunicode(converted_math)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn double_struck(c: char) -> char {
+    const UPPER: [char; 26] = [
+        '𝔸', '𝔹', 'ℂ', '𝔻', '𝔼', '𝔽', '𝔾', 'ℍ', '𝕀', '𝕁', '𝕂', '𝕃', '𝕄', 'ℕ', '𝕆', 'ℙ', 'ℚ', 'ℝ',
+        '𝕊', '𝕋', '𝕌', '𝕍', '𝕎', '𝕏', '𝕐', 'ℤ',
+    ];
+    const LOWER: [char; 26] = [
+        '𝕒', '𝕓', '𝕔', '𝕕', '𝕖', '𝕗', '𝕘', '𝕙', '𝕚', '𝕛', '𝕜', '𝕝', '𝕞', '𝕟', '𝕠', '𝕡', '𝕢', '𝕣',
+        '𝕤', '𝕥', '𝕦', '𝕧', '𝕨', '𝕩', '𝕪', '𝕫',
+    ];
+    const DIGITS: [char; 10] = ['𝟘', '𝟙', '𝟚', '𝟛', '𝟜', '𝟝', '𝟞', '𝟟', '𝟠', '𝟡'];
+    match c {
+        'A'..='Z' => UPPER[(c as u8 - b'A') as usize],
+        'a'..='z' => LOWER[(c as u8 - b'a') as usize],
+        '0'..='9' => DIGITS[(c as u8 - b'0') as usize],
+        _ => c,
+    }
+}
+
+fn superscript(s: &str) -> Option<String> {
+    s.chars().map(superscript_char).collect()
+}
+
+fn superscript_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '⁰',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        '+' => '⁺',
+        '-' => '⁻',
+        '=' => '⁼',
+        '(' => '⁽',
+        ')' => '⁾',
+        'a' => 'ᵃ',
+        'b' => 'ᵇ',
+        'c' => 'ᶜ',
+        'd' => 'ᵈ',
+        'e' => 'ᵉ',
+        'f' => 'ᶠ',
+        'g' => 'ᵍ',
+        'h' => 'ʰ',
+        'i' => 'ⁱ',
+        'j' => 'ʲ',
+        'k' => 'ᵏ',
+        'l' => 'ˡ',
+        'm' => 'ᵐ',
+        'n' => 'ⁿ',
+        'o' => 'ᵒ',
+        'p' => 'ᵖ',
+        'r' => 'ʳ',
+        's' => 'ˢ',
+        't' => 'ᵗ',
+        'u' => 'ᵘ',
+        'v' => 'ᵛ',
+        'w' => 'ʷ',
+        'x' => 'ˣ',
+        'y' => 'ʸ',
+        'z' => 'ᶻ',
+        _ => return None,
+    })
+}
+
+fn subscript(s: &str) -> Option<String> {
+    s.chars().map(subscript_char).collect()
+}
+
+fn subscript_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' => '₋',
+        '=' => '₌',
+        '(' => '₍',
+        ')' => '₎',
+        'a' => 'ₐ',
+        'e' => 'ₑ',
+        'h' => 'ₕ',
+        'i' => 'ᵢ',
+        'j' => 'ⱼ',
+        'k' => 'ₖ',
+        'l' => 'ₗ',
+        'm' => 'ₘ',
+        'n' => 'ₙ',
+        'o' => 'ₒ',
+        'p' => 'ₚ',
+        'r' => 'ᵣ',
+        's' => 'ₛ',
+        't' => 'ₜ',
+        'u' => 'ᵤ',
+        'v' => 'ᵥ',
+        'x' => 'ₓ',
+        _ => return None,
+    })
+}
+
+fn latex_command_to_unicode(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" | "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "vartheta" => "ϑ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "omicron" => "ο",
+        "pi" => "π",
+        "varpi" => "ϖ",
+        "rho" => "ρ",
+        "varrho" => "ϱ",
+        "sigma" => "σ",
+        "varsigma" => "ς",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" => "φ",
+        "varphi" => "ϕ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Xi" => "Ξ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        "times" => "×",
+        "cdot" => "·",
+        "pm" => "±",
+        "mp" => "∓",
+        "leq" | "le" => "≤",
+        "geq" | "ge" => "≥",
+        "neq" | "ne" => "≠",
+        "approx" => "≈",
+        "sim" => "∼",
+        "simeq" => "≃",
+        "cong" => "≅",
+        "propto" => "∝",
+        "infty" => "∞",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "sum" => "∑",
+        "prod" => "∏",
+        "int" => "∫",
+        "rightarrow" | "to" => "→",
+        "leftarrow" => "←",
+        "leftrightarrow" => "↔",
+        "Rightarrow" => "⇒",
+        "Leftarrow" => "⇐",
+        "mapsto" => "↦",
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        "supset" => "⊃",
+        "subseteq" => "⊆",
+        "supseteq" => "⊇",
+        "cup" => "∪",
+        "cap" => "∩",
+        "forall" => "∀",
+        "exists" => "∃",
+        "emptyset" => "∅",
+        "ldots" => "…",
+        "cdots" => "⋯",
+        "quad" | "qquad" => " ",
+        "left" | "right" => "",
+        _ => return None,
+    })
 }
 
 /// Loose equality for title strings: case-insensitive, ignoring trailing
@@ -173,6 +539,53 @@ mod tests {
         assert_eq!(
             strip_html_tags("Before  <i> middle </i>  after"),
             "Before middle after"
+        );
+    }
+
+    // === normalize_title ==================================================
+
+    #[test]
+    fn normalize_title_converts_double_struck_superscript_and_fallback() {
+        assert_eq!(
+            normalize_title("Calabi–Yau threefolds in $${\\mathbb {P}}^6$$ P 6"),
+            "Calabi–Yau threefolds in ℙ⁶"
+        );
+    }
+
+    #[test]
+    fn normalize_title_converts_greek_and_operators() {
+        assert_eq!(
+            normalize_title("$$\\alpha + \\beta = \\gamma$$"),
+            "α + β = γ"
+        );
+        assert_eq!(normalize_title("$$x \\times y$$"), "x × y");
+    }
+
+    #[test]
+    fn normalize_title_converts_html_sup_sub() {
+        assert_eq!(
+            normalize_title("H<sub>2</sub>O and x<sup>2</sup>"),
+            "H₂O and x²"
+        );
+        assert_eq!(normalize_title("2<sup>nd</sup> edition"), "2ⁿᵈ edition");
+    }
+
+    #[test]
+    fn normalize_title_keeps_plain_titles_unchanged() {
+        assert_eq!(normalize_title("A simple title"), "A simple title");
+        assert_eq!(normalize_title("Costs $5 and $10"), "Costs $5 and $10");
+    }
+
+    #[test]
+    fn normalize_title_does_not_remove_non_matching_fallback() {
+        assert_eq!(normalize_title("$$2$$ 2D"), "2 2D");
+    }
+
+    #[test]
+    fn normalize_title_still_strips_other_tags() {
+        assert_eq!(
+            normalize_title("The <i>Drosophila</i> $$x^2$$ x2 gene"),
+            "The Drosophila x² gene"
         );
     }
 
